@@ -56,6 +56,9 @@ class DeltaBdi : public ble_client::BLEClientNode, public DeltaBdiListener, publ
 #ifdef USE_DELTA_BDI_CAUTION
   SUB_SENSOR(dark_start_shutdown)
 #endif
+#ifdef USE_DELTA_BDI_WRITES
+  SUB_SENSOR(gate_time_left)
+#endif
 #endif
 #ifdef USE_BINARY_SENSOR
   SUB_BINARY_SENSOR(link_connected)

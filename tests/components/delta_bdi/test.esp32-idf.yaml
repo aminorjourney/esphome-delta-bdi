@@ -55,6 +55,8 @@ sensor:
       name: Busbar rating
     dark_start_shutdown:
       name: Dark Start shutdown
+    gate_time_left:
+      name: Gated change time left
     battery_charge_power:
       name: Battery charge power
     battery_discharge_power:

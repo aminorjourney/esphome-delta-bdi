@@ -136,12 +136,15 @@ def _hub_config_for(config: ConfigType) -> ConfigType:
     return full.get_config_for_path(hub_path)
 
 
-def final_validate_tiers(tiers: dict[str, str]):
+def final_validate_tiers(tiers: dict[str, str | tuple[str, ...]]):
     def validate(config: ConfigType) -> ConfigType:
         hub = _hub_config_for(config)
         for key, option in tiers.items():
-            if key in config and not hub.get(option):
-                raise cv.Invalid(f"{key} needs {option} on the delta_bdi hub")
+            options = (option,) if isinstance(option, str) else option
+            if key in config and not any(hub.get(o) for o in options):
+                raise cv.Invalid(
+                    f"{key} needs {' or '.join(options)} on the delta_bdi hub"
+                )
         return config
 
     return validate

@@ -22,6 +22,7 @@ from esphome.types import ConfigType
 
 from . import (
     CONF_CAUTION_CONTROLS,
+    CONF_DANGER_CONTROLS,
     CONF_DELTA_BDI_ID,
     DELTA_BDI_COMPONENT_SCHEMA,
     final_validate_platform,
@@ -120,6 +121,13 @@ SENSORS = {
         entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
         icon="mdi:timer-sand",
     ),
+    "gate_time_left": sensor.sensor_schema(
+        unit_of_measurement=UNIT_SECOND,
+        accuracy_decimals=0,
+        device_class=DEVICE_CLASS_DURATION,
+        entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
+        icon="mdi:timer-lock-open-outline",
+    ),
 }
 
 CONFIG_SCHEMA = DELTA_BDI_COMPONENT_SCHEMA.extend(
@@ -128,7 +136,12 @@ CONFIG_SCHEMA = DELTA_BDI_COMPONENT_SCHEMA.extend(
 
 
 _check_platform = final_validate_platform(())
-_check_tiers = final_validate_tiers({"dark_start_shutdown": CONF_CAUTION_CONTROLS})
+_check_tiers = final_validate_tiers(
+    {
+        "dark_start_shutdown": CONF_CAUTION_CONTROLS,
+        "gate_time_left": (CONF_CAUTION_CONTROLS, CONF_DANGER_CONTROLS),
+    }
+)
 
 
 def FINAL_VALIDATE_SCHEMA(config: ConfigType) -> ConfigType:

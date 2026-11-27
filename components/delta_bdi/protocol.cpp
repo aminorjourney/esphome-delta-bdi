@@ -82,7 +82,7 @@ static const uint16_t BATTERY_REGISTERS[] = {
 // Fingerprints (model and firmware) on which writes have been tested, by writing a value and restoring it with
 // read-back. Any other fingerprint, including one changed by a firmware update, stays read-only.
 static const char *const KNOWN_FINGERPRINTS[] = {
-    nullptr,
+    "E4_BDI sys 1.1.37 pwr N/A safety N/A d2d 1.1.6 whb 0.1.0.9 backup-ready",
 };
 
 const FramedSpec FRAMED_FAULT_READS[] = {
@@ -593,7 +593,7 @@ Refusal check_write(const WriteGate &gate, uint16_t addr, int32_t value) {
     return Refusal::UNVERIFIED;
   if (!gate.fresh)
     return Refusal::STALE;
-  if (!gate.armed)
+  if (!gate.armed && addr != REG_DS_SHUTDOWN)
     return Refusal::NOT_ARMED;
   if (gate.busy)
     return Refusal::BUSY;
@@ -724,7 +724,7 @@ const char *refusal_reason(Refusal refusal) {
     case Refusal::DS_STATE_UNKNOWN:
       return "Dark Start Battery state (40413) has not been read yet";
     case Refusal::DS_NOT_ISOLATED:
-      return "turn off the AC breaker and DC switch before shutting down the Dark Start Battery";
+      return "turn off the AC breaker and DC switch first";
     default:
       return "refused";
   }

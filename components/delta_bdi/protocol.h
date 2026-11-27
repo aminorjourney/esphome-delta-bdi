@@ -251,6 +251,9 @@ class Acknowledge {
   }
   void disarm() { this->armed_ = false; }
   bool armed(uint32_t now) const { return this->armed_ && now - this->since_ < ACKNOWLEDGE_WINDOW_MS; }
+  uint32_t seconds_left(uint32_t now) const {
+    return this->armed(now) ? (ACKNOWLEDGE_WINDOW_MS - (now - this->since_) + 999) / 1000 : 0;
+  }
   bool consume(uint32_t now) {
     bool ok = this->armed(now);
     this->armed_ = false;
@@ -332,6 +335,9 @@ class DangerChallenge {
   void clear() { this->action_ = nullptr; }
   bool active(uint32_t now) const { return this->action_ != nullptr && now - this->since_ < DANGER_WINDOW_MS; }
   bool pending() const { return this->action_ != nullptr; }
+  uint32_t seconds_left(uint32_t now) const {
+    return this->active(now) ? (DANGER_WINDOW_MS - (now - this->since_) + 999) / 1000 : 0;
+  }
   const DangerAction *action() const { return this->action_; }
   size_t expected(char *out, size_t out_len) const;
   ChallengeResult confirm(const char *typed, uint32_t now, const DangerAction **confirmed);

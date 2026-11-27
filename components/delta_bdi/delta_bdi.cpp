@@ -2,6 +2,7 @@
 
 #if defined(USE_ESP32) && defined(USE_DELTA_BDI_CLIENT)
 
+#include <algorithm>
 #include <cinttypes>
 #include <cmath>
 #include <cstdio>
@@ -92,6 +93,9 @@ void DeltaBdi::dump_config() {
   LOG_SENSOR("  ", "Op state code", this->op_state_code_sensor_);
   LOG_SENSOR("  ", "Grid presence code", this->grid_presence_code_sensor_);
   LOG_SENSOR("  ", "Busbar rating", this->busbar_rating_sensor_);
+#ifdef USE_DELTA_BDI_WRITES
+  LOG_SENSOR("  ", "Gate time left", this->gate_time_left_sensor_);
+#endif
 #endif
 #ifdef USE_BINARY_SENSOR
   LOG_BINARY_SENSOR("  ", "Link connected", this->link_connected_binary_sensor_);
@@ -870,9 +874,10 @@ void DeltaBdi::request_write(uint16_t addr, int32_t value) {
     this->republish_control(addr);
     return;
   }
-  this->acknowledge_.consume(now);
-  this->publish_acknowledge_(false);
-  if (addr == REG_DS_SHUTDOWN) {
+  if (addr != REG_DS_SHUTDOWN) {
+    this->acknowledge_.consume(now);
+    this->publish_acknowledge_(false);
+  } else {
     ESP_LOGW(TAG, "Shutting down the Dark Start Battery: the inverter will power down and the link will drop");
     this->dark_start_reported_ = false;
   }
@@ -1004,7 +1009,7 @@ void DeltaBdi::publish_status_(const char *format, ...) {
 #ifdef USE_TEXT_SENSOR
   if (this->control_status_text_sensor_ == nullptr)
     return;
-  char buf[128];
+  char buf[256];
   va_list args;
   va_start(args, format);
   std::vsnprintf(buf, sizeof(buf), format, args);
@@ -1039,8 +1044,10 @@ void DeltaBdi::publish_dark_start_down_() {
 }
 
 void DeltaBdi::check_writes_() {
+  uint32_t left = 0;
 #ifdef USE_DELTA_BDI_CAUTION
   this->check_acknowledge_();
+  left = this->acknowledge_.seconds_left(millis());
 #endif
 #ifdef USE_DELTA_BDI_DANGER
   if (this->challenge_.pending() && !this->challenge_.active(millis())) {
@@ -1048,6 +1055,12 @@ void DeltaBdi::check_writes_() {
     this->challenge_.clear();
     this->end_danger_("Expired: choose the action again");
   }
+  left = std::max(left, this->challenge_.seconds_left(millis()));
+#endif
+#ifdef USE_SENSOR
+  if (this->gate_time_left_sensor_ != nullptr &&
+      (!this->gate_time_left_sensor_->has_state() || this->gate_time_left_sensor_->state != static_cast<float>(left)))
+    this->gate_time_left_sensor_->publish_state(left);
 #endif
 }
 

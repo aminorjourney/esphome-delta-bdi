@@ -379,6 +379,10 @@ static void test_sleep_solar_ds() {
   CHECK(check_write(d, REG_DS_SHUTDOWN, 1) == Refusal::DS_NOT_ISOLATED);
   d.ds_charge_state = 0;
   CHECK(check_write(d, REG_DS_SHUTDOWN, 1) == Refusal::NONE);
+  d.armed = false;
+  CHECK(check_write(d, REG_DS_SHUTDOWN, 1) == Refusal::NONE);
+  d.verified = false;
+  CHECK(check_write(d, REG_DS_SHUTDOWN, 1) == Refusal::UNVERIFIED);
   CHECK(check_write(d, REG_DS_SHUTDOWN, 0) == Refusal::OUT_OF_RANGE);
   Frame f = write_frame(REG_DS_SHUTDOWN, 1);
   CHECK(f.len == 8 && f.data[2] == 0x9D && f.data[3] == 0xDC && f.data[5] == 0x01);
@@ -391,11 +395,13 @@ static void test_acknowledge() {
   CHECK(!a.armed(0));
   a.arm(1000);
   CHECK(a.armed(1000) && a.armed(60999));
+  CHECK(a.seconds_left(1000) == 60 && a.seconds_left(1001) == 60 && a.seconds_left(60999) == 1);
+  CHECK(a.seconds_left(61000) == 0);
   CHECK(!a.armed(61000));
   CHECK(!a.consume(61000));
   a.arm(5000);
   CHECK(a.consume(5001));
-  CHECK(!a.armed(5002) && !a.consume(5002));
+  CHECK(!a.armed(5002) && !a.consume(5002) && a.seconds_left(5002) == 0);
   a.arm(0xFFFFF000u);
   CHECK(a.armed(0x00000100u));
   a.disarm();
@@ -493,6 +499,7 @@ static void test_danger_challenge() {
   c.expected(want, sizeof(want));
   CHECK(std::strcmp(want, "ZERO EXPORT ON 0482") == 0);
   CHECK(c.active(60999) && !c.active(61000));
+  CHECK(c.seconds_left(1000) == 60 && c.seconds_left(60999) == 1 && c.seconds_left(61000) == 0);
   CHECK(c.confirm("  ZERO EXPORT ON 0482 ", 2000, &got) == ChallengeResult::OK && got == on);
   CHECK(!c.pending());
   CHECK(c.confirm("ZERO EXPORT ON 0482", 2001, &got) == ChallengeResult::NO_CHALLENGE);

@@ -1,0 +1,143 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+// Delta BDI wire protocol: frame building, CRCs and reply parsing.
+// Only this code builds frames for the inverter, so every request passes its allowlist and tier checks.
+
+namespace esphome::delta_bdi {
+
+static constexpr size_t MAX_FRAME = 24;
+static constexpr size_t MAX_REPLY = 64;
+static constexpr size_t MAX_REPLY_DATA = 48;
+
+static constexpr uint16_t REG_RUNNING_MODE = 49949;
+static constexpr uint16_t REG_SOLAR_METER_STATUS = 49989;
+static constexpr uint16_t REG_GRID_METER_STATUS = 49990;
+static constexpr uint16_t REG_GRID_POWER = 49991;
+static constexpr uint16_t REG_SOLAR_POWER = 49992;
+static constexpr uint16_t REG_BATTERY_STATUS = 49997;
+static constexpr uint16_t REG_BATTERY_CHARGE_POWER = 49998;
+static constexpr uint16_t REG_BATTERY_DISCHARGE_POWER = 49999;
+static constexpr uint16_t REG_BATTERY_SOC = 50024;
+static constexpr uint16_t REG_BATTERY_SOH = 50025;
+static constexpr uint16_t REG_BATTERY_STATE = 50082;
+static constexpr uint16_t REG_BATTERY_FAULTS = 46057;
+static constexpr uint16_t REG_D2D_FAULTS = 40394;
+static constexpr uint16_t REG_WHB_STATUS = 40481;
+static constexpr uint16_t REG_CLOUD_STATE = 50519;
+static constexpr uint16_t REG_UTILITY_CODE = 50032;
+static constexpr uint16_t REG_LOAD_POWER = 46001;
+static constexpr uint16_t REG_GRID_FREQUENCY = 40266;
+static constexpr uint16_t REG_TRUCK_DC_VOLTAGE = 40383;
+static constexpr uint16_t REG_TRUCK_DC_CURRENT = 40384;
+static constexpr uint16_t REG_TRUCK_DC_POWER = 40397;
+static constexpr uint16_t REG_DARK_START_VOLTAGE = 40343;
+static constexpr uint16_t REG_INVERTER_STATE = 40377;
+static constexpr uint16_t REG_OP_STATE = 40378;
+static constexpr uint16_t REG_GRID_PRESENCE = 40387;
+// Not read by the app. Delta's cloud reads all three, beside the D2D fault word (40394); they were zero in the
+// two snapshots we have (2026-11-23, grid-tied). Published raw until a real reading identifies them.
+static constexpr uint16_t REG_UNIDENTIFIED_40390 = 40390;
+static constexpr uint16_t REG_UNIDENTIFIED_40392 = 40392;
+static constexpr uint16_t REG_UNIDENTIFIED_40396 = 40396;
+
+static constexpr uint16_t REG_HANDSHAKE = 51030;
+
+// WHB (Whole Home Backup transfer box) status: bits 0-4 are faults; bit 6 (grid present) and bit 7 (grid relay
+// closed) are normal state.
+static constexpr uint32_t WHB_FAULT_MASK = 0x1F;
+static constexpr uint32_t WHB_GRID_PRESENT = 0x40;
+static constexpr uint32_t WHB_GRID_RELAY_CLOSED = 0x80;
+static constexpr uint32_t CLOUD_CONNECTED = 0x10;
+
+struct ReadSpec {
+  uint16_t addr;
+  uint8_t count;
+};
+
+struct FramedSpec {
+  uint8_t cmd;
+  uint8_t sub;
+};
+
+static constexpr FramedSpec FRAMED_POWER_FAULTS{121, 2};
+static constexpr FramedSpec FRAMED_SAFETY_FAULTS{121, 3};
+static constexpr FramedSpec FRAMED_EMS_FAULTS{1, 51};
+static constexpr FramedSpec FRAMED_SYSTEM_FAULTS{120, 2};
+static constexpr FramedSpec FRAMED_SERIAL{0, 9};
+static constexpr FramedSpec FRAMED_KEEPALIVE{1, 1};
+
+extern const ReadSpec POLL_READS[];
+extern const size_t POLL_READS_COUNT;
+extern const FramedSpec FRAMED_FAULT_READS[];
+extern const size_t FRAMED_FAULT_READS_COUNT;
+
+struct Frame {
+  uint8_t data[MAX_FRAME]{};
+  uint8_t len{0};
+  bool empty() const { return this->len == 0; }
+};
+
+enum class ReplyKind : uint8_t { NONE, READ, WRITE_ACK, EXCEPTION, FRAMED, FRAMED_NAK };
+
+struct Reply {
+  ReplyKind kind{ReplyKind::NONE};
+  uint8_t fn{0};
+  uint8_t sub{0};
+  uint16_t addr{0};
+  uint32_t value{0};
+  uint8_t data[MAX_REPLY_DATA]{};
+  uint8_t data_len{0};
+};
+
+uint16_t crc16_modbus(const uint8_t *data, size_t len);
+uint16_t crc16_framed(const uint8_t *data, size_t len);
+
+const ReadSpec *find_read(uint16_t addr);
+bool is_framed_read(uint8_t cmd, uint8_t sub);
+
+Frame read_frame(uint16_t addr);
+Frame framed_request(uint8_t cmd, uint8_t sub);
+Frame handshake_frame();
+
+class Reassembler {
+ public:
+  Reply feed(const uint8_t *chunk, size_t len);
+  void reset() { this->len_ = 0; }
+  size_t pending() const { return this->len_; }
+
+ protected:
+  Reply parse_framed_();
+  Reply parse_modbus_();
+
+  uint8_t buf_[MAX_REPLY]{};
+  size_t len_{0};
+};
+
+enum class GridStatus : uint8_t { UNKNOWN, CONNECTED, EXPORTING, STARTING_BACKUP, ISLANDING, RECONNECTING, GRID_OFF };
+
+static constexpr int16_t GRID_STATUS_DEADBAND_W = 50;
+// Truck DC voltage idles at ~2 V when backup power isn't running; 50 V is an arbitrary threshold for "truck
+// connected and supplying the bus". The register reports tenths of a volt (decivolts), so 50 V is 500.
+static constexpr int16_t TRUCK_BUS_UP_DECIVOLTS = 500;
+
+GridStatus grid_status(uint32_t whb, int16_t grid_w, int16_t truck_w, int16_t truck_decivolts);
+const char *grid_status_name(GridStatus status);
+
+const char *running_mode_name(uint32_t code);
+const char *battery_state_name(uint32_t code);
+const char *utility_code_name(uint32_t code);
+
+extern const char *const FAULT_NAMES_POWER_STAGE[32];
+extern const char *const FAULT_NAMES_GRID_SAFETY[32];
+extern const char *const FAULT_NAMES_ENERGY_MANAGEMENT[32];
+extern const char *const FAULT_NAMES_SYSTEM[32];
+extern const char *const FAULT_NAMES_BATTERY[32];
+extern const char *const FAULT_NAMES_TRUCK_DC[32];
+extern const char *const FAULT_NAMES_BACKUP_TRANSFER[32];
+
+size_t format_fault_bits(const char *const *names, uint32_t bits, char *out, size_t out_len);
+
+}  // namespace esphome::delta_bdi

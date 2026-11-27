@@ -1,0 +1,352 @@
+#include "protocol.h"
+
+#include <cstdio>
+#include <cstring>
+
+namespace esphome::delta_bdi {
+
+static constexpr uint8_t MODBUS_ADDR = 0x01;
+static constexpr uint8_t FN_READ = 0x65;
+static constexpr uint8_t FN_HANDSHAKE = 0x66;
+static constexpr uint8_t FN_WRITE_SINGLE = 0x06;
+static constexpr uint8_t FN_WRITE_MULTI = 0x10;
+static constexpr uint8_t FN_EXCEPTION = 0x80;
+
+static constexpr uint8_t STX = 0x02;
+static constexpr uint8_t ENQ = 0x05;
+static constexpr uint8_t ACK = 0x06;
+static constexpr uint8_t NAK = 0x15;
+static constexpr uint8_t ETX = 0x03;
+static constexpr uint8_t FRAMED_ADDR = 0x01;
+
+// Read allowlist: the registers Delta's M Professional app or Delta's cloud reads, with the same counts.
+// Add a register only if one of them reads it; read_frame() refuses anything not listed.
+const ReadSpec POLL_READS[] = {
+    {REG_RUNNING_MODE, 1},         {REG_SOLAR_METER_STATUS, 1},
+    {REG_SOLAR_POWER, 1},          {REG_GRID_METER_STATUS, 1},
+    {REG_GRID_POWER, 1},           {REG_BATTERY_STATUS, 1},
+    {REG_BATTERY_CHARGE_POWER, 1}, {REG_BATTERY_DISCHARGE_POWER, 1},
+    {REG_BATTERY_SOC, 1},          {REG_BATTERY_SOH, 1},
+    {REG_BATTERY_STATE, 1},        {REG_BATTERY_FAULTS, 2},
+    {REG_D2D_FAULTS, 2},           {REG_WHB_STATUS, 1},
+    {REG_CLOUD_STATE, 1},          {REG_UTILITY_CODE, 1},
+    {REG_LOAD_POWER, 1},           {REG_GRID_FREQUENCY, 1},
+    {REG_TRUCK_DC_VOLTAGE, 1},     {REG_TRUCK_DC_CURRENT, 1},
+    {REG_TRUCK_DC_POWER, 1},       {REG_DARK_START_VOLTAGE, 1},
+    {REG_INVERTER_STATE, 1},       {REG_OP_STATE, 1},
+    {REG_GRID_PRESENCE, 1},        {REG_UNIDENTIFIED_40390, 2},
+    {REG_UNIDENTIFIED_40392, 2},   {REG_UNIDENTIFIED_40396, 1},
+};
+const size_t POLL_READS_COUNT = sizeof(POLL_READS) / sizeof(POLL_READS[0]);
+
+const FramedSpec FRAMED_FAULT_READS[] = {
+    FRAMED_POWER_FAULTS,
+    FRAMED_SAFETY_FAULTS,
+    FRAMED_EMS_FAULTS,
+    FRAMED_SYSTEM_FAULTS,
+};
+const size_t FRAMED_FAULT_READS_COUNT = sizeof(FRAMED_FAULT_READS) / sizeof(FRAMED_FAULT_READS[0]);
+
+static const FramedSpec FRAMED_OTHER_READS[] = {
+    FRAMED_SERIAL,
+    FRAMED_KEEPALIVE,
+};
+
+static uint16_t crc16_a001(uint16_t crc, const uint8_t *data, size_t len) {
+  for (size_t i = 0; i < len; i++) {
+    crc ^= data[i];
+    for (int b = 0; b < 8; b++)
+      crc = (crc & 1) ? (crc >> 1) ^ 0xA001 : crc >> 1;
+  }
+  return crc;
+}
+
+uint16_t crc16_modbus(const uint8_t *data, size_t len) { return crc16_a001(0xFFFF, data, len); }
+
+uint16_t crc16_framed(const uint8_t *data, size_t len) { return crc16_a001(0x0000, data, len); }
+
+const ReadSpec *find_read(uint16_t addr) {
+  for (const auto &r : POLL_READS) {
+    if (r.addr == addr)
+      return &r;
+  }
+  return nullptr;
+}
+
+bool is_framed_read(uint8_t cmd, uint8_t sub) {
+  for (const auto &l : FRAMED_FAULT_READS) {
+    if (l.cmd == cmd && l.sub == sub)
+      return true;
+  }
+  for (const auto &l : FRAMED_OTHER_READS) {
+    if (l.cmd == cmd && l.sub == sub)
+      return true;
+  }
+  return false;
+}
+
+static void push(Frame &f, uint8_t b) { f.data[f.len++] = b; }
+
+static void push_modbus_crc(Frame &f) {
+  uint16_t crc = crc16_modbus(f.data, f.len);
+  push(f, crc & 0xFF);
+  push(f, crc >> 8);
+}
+
+Frame read_frame(uint16_t addr) {
+  Frame f;
+  const ReadSpec *spec = find_read(addr);
+  if (spec == nullptr)
+    return f;
+  push(f, MODBUS_ADDR);
+  push(f, FN_READ);
+  push(f, addr >> 8);
+  push(f, addr & 0xFF);
+  push(f, 0x00);
+  push(f, spec->count);
+  push_modbus_crc(f);
+  return f;
+}
+
+Frame framed_request(uint8_t cmd, uint8_t sub) {
+  Frame f;
+  if (!is_framed_read(cmd, sub))
+    return f;
+  push(f, STX);
+  push(f, ENQ);
+  push(f, FRAMED_ADDR);
+  push(f, 0x02);
+  push(f, cmd);
+  push(f, sub);
+  uint16_t crc = crc16_framed(f.data + 1, f.len - 1);
+  push(f, crc & 0xFF);
+  push(f, crc >> 8);
+  push(f, ETX);
+  return f;
+}
+
+Frame handshake_frame() {
+  Frame f;
+  push(f, MODBUS_ADDR);
+  push(f, FN_HANDSHAKE);
+  push(f, REG_HANDSHAKE >> 8);
+  push(f, REG_HANDSHAKE & 0xFF);
+  push(f, 0x00);
+  push(f, 0x01);
+  push_modbus_crc(f);
+  return f;
+}
+
+Reply Reassembler::feed(const uint8_t *chunk, size_t len) {
+  if (this->len_ + len > MAX_REPLY) {
+    this->len_ = 0;
+    return {};
+  }
+  std::memcpy(this->buf_ + this->len_, chunk, len);
+  this->len_ += len;
+  if (this->len_ == 0)
+    return {};
+  if (this->buf_[0] == STX)
+    return this->parse_framed_();
+  if (this->buf_[0] == MODBUS_ADDR)
+    return this->parse_modbus_();
+  this->len_ = 0;
+  return {};
+}
+
+// Framed reply: 02 ACK(06)|NAK(15) 01 LEN CMD SUB DATA... CRClo CRChi 03. LEN counts CMD, SUB and DATA; the CRC
+// covers the ACK/NAK byte through the end of DATA.
+Reply Reassembler::parse_framed_() {
+  Reply r;
+  if (this->len_ < 4)
+    return r;
+  uint8_t body = this->buf_[3];
+  size_t need = size_t(body) + 7;
+  if (body < 2 || need > MAX_REPLY) {
+    this->len_ = 0;
+    return r;
+  }
+  if (this->len_ < need)
+    return r;
+  uint16_t crc = crc16_framed(this->buf_ + 1, need - 4);
+  bool ok = this->len_ == need && this->buf_[need - 1] == ETX &&
+            crc == uint16_t(this->buf_[need - 3] | (this->buf_[need - 2] << 8)) &&
+            (this->buf_[1] == ACK || this->buf_[1] == NAK);
+  if (ok) {
+    r.kind = this->buf_[1] == NAK ? ReplyKind::FRAMED_NAK : ReplyKind::FRAMED;
+    r.fn = this->buf_[4];
+    r.sub = this->buf_[5];
+    size_t n = need - 9;
+    if (n > MAX_REPLY_DATA)
+      n = MAX_REPLY_DATA;
+    std::memcpy(r.data, this->buf_ + 6, n);
+    r.data_len = n;
+    for (size_t i = 0; i < n && i < 4; i++)
+      r.value = (r.value << 8) | r.data[i];
+  }
+  this->len_ = 0;
+  return r;
+}
+
+// Modbus replies. 0x65 read: 01 65 ADDRhi ADDRlo 00 COUNT BYTES DATA... CRClo CRChi (echoes the request, then data).
+// 0x06/0x10 write: 8-byte echo. Exception: 01 FN|80 CODE CRClo CRChi. Write and exception replies follow standard
+// Modbus and are not yet confirmed on the E4_BDI.
+Reply Reassembler::parse_modbus_() {
+  Reply r;
+  if (this->len_ < 2)
+    return r;
+  uint8_t fn = this->buf_[1];
+  size_t need;
+  if (fn == FN_READ) {
+    if (this->len_ < 7)
+      return r;
+    uint8_t bytes = this->buf_[6];
+    if (bytes > 8 || bytes != this->buf_[5] * 2) {
+      this->len_ = 0;
+      return r;
+    }
+    need = size_t(bytes) + 9;
+  } else if (fn == FN_WRITE_SINGLE || fn == FN_WRITE_MULTI) {
+    need = 8;
+  } else if (fn & FN_EXCEPTION) {
+    need = 5;
+  } else {
+    this->len_ = 0;
+    return r;
+  }
+  if (this->len_ < need)
+    return r;
+  bool ok = this->len_ == need &&
+            crc16_modbus(this->buf_, need - 2) == uint16_t(this->buf_[need - 2] | (this->buf_[need - 1] << 8));
+  if (ok) {
+    r.fn = fn;
+    if (fn == FN_READ) {
+      r.kind = ReplyKind::READ;
+      r.addr = uint16_t(this->buf_[2] << 8 | this->buf_[3]);
+      r.data_len = this->buf_[6];
+      std::memcpy(r.data, this->buf_ + 7, r.data_len);
+      for (size_t i = 0; i < r.data_len; i++)
+        r.value = (r.value << 8) | r.data[i];
+    } else if (fn & FN_EXCEPTION) {
+      r.kind = ReplyKind::EXCEPTION;
+      r.value = this->buf_[2];
+    } else {
+      r.kind = ReplyKind::WRITE_ACK;
+      r.addr = uint16_t(this->buf_[2] << 8 | this->buf_[3]);
+      r.value = uint16_t(this->buf_[4] << 8 | this->buf_[5]);
+    }
+  }
+  this->len_ = 0;
+  return r;
+}
+
+// Grid status from the WHB flags and power flow. While the truck powers the house it stays Islanding, even once
+// the grid returns: the inverter waits for a stable grid before reconnecting. "Starting backup" is expected
+// behaviour still to be tested in a real power outage.
+GridStatus grid_status(uint32_t whb, int16_t grid_w, int16_t truck_w, int16_t truck_decivolts) {
+  bool present = whb & WHB_GRID_PRESENT;
+  bool closed = whb & WHB_GRID_RELAY_CLOSED;
+  bool truck_powering = truck_w > GRID_STATUS_DEADBAND_W || truck_w < -GRID_STATUS_DEADBAND_W;
+  if (present && closed)
+    return grid_w < -GRID_STATUS_DEADBAND_W ? GridStatus::EXPORTING : GridStatus::CONNECTED;
+  if (closed)
+    return GridStatus::UNKNOWN;
+  if (truck_powering)
+    return GridStatus::ISLANDING;
+  if (present)
+    return GridStatus::RECONNECTING;
+  return truck_decivolts > TRUCK_BUS_UP_DECIVOLTS ? GridStatus::STARTING_BACKUP : GridStatus::GRID_OFF;
+}
+
+const char *grid_status_name(GridStatus status) {
+  switch (status) {
+    case GridStatus::CONNECTED:
+      return "Connected";
+    case GridStatus::EXPORTING:
+      return "Exporting";
+    case GridStatus::STARTING_BACKUP:
+      return "Starting backup";
+    case GridStatus::ISLANDING:
+      return "Islanding";
+    case GridStatus::RECONNECTING:
+      return "Reconnecting";
+    case GridStatus::GRID_OFF:
+      return "Grid off";
+    default:
+      return "Unknown";
+  }
+}
+
+const char *running_mode_name(uint32_t code) {
+  static const char *const NAMES[] = {"Unknown",     "Self Consumption", "Limited Export",
+                                      "Time of Use", "Solar Only",       "Discharge",
+                                      "Backup",      "Solar Charge",     "Max Self Consumption"};
+  return code < sizeof(NAMES) / sizeof(NAMES[0]) ? NAMES[code] : nullptr;
+}
+
+const char *battery_state_name(uint32_t code) {
+  switch (code) {
+    case 0:
+      return "Offline";
+    case 1:
+      return "Standby";
+    case 3:
+      return "Enabled";
+    case 5:
+      return "Fault";
+    case 10:
+      return "Sleep";
+    default:
+      return nullptr;
+  }
+}
+
+const char *utility_code_name(uint32_t code) {
+  static const char *const NAMES[] = {"IEEE 1547",
+                                      "IEEE 1547a",
+                                      "CA Rule 21",
+                                      "Hawaii/Oahu/Maui",
+                                      "Molokai/Lanai",
+                                      "Puerto Rico",
+                                      "New England",
+                                      "NYSEG",
+                                      nullptr,
+                                      "Kauai",
+                                      "IEEE 1547-2018",
+                                      "IEEE 1547-2018 HECO",
+                                      "IEEE 1547-2018 NY",
+                                      "IEEE 1547-2018 BGE",
+                                      "IEEE 1547-2018 PE",
+                                      "IEEE 1547-2018 PHI",
+                                      nullptr,
+                                      "IEEE 1547-2018 NY ORU",
+                                      nullptr,
+                                      "IEEE 1547-2018 RPU",
+                                      "IEEE 1547-2018 Ameren",
+                                      "IEEE 1547-2018 Sawnee EMC"};
+  return code < sizeof(NAMES) / sizeof(NAMES[0]) ? NAMES[code] : nullptr;
+}
+
+// Fault text: "None", or the names of the set bits, comma-separated; unnamed bits show as "Unknown fault (bit N)".
+size_t format_fault_bits(const char *const *names, uint32_t bits, char *out, size_t out_len) {
+  if (out_len == 0)
+    return 0;
+  if (bits == 0)
+    return std::snprintf(out, out_len, "None");
+  size_t n = 0;
+  out[0] = '\0';
+  for (int b = 0; b < 32 && n + 1 < out_len; b++) {
+    if (!(bits & (1u << b)))
+      continue;
+    const char *sep = n == 0 ? "" : ", ";
+    const char *name = names != nullptr ? names[b] : nullptr;
+    int w = name != nullptr ? std::snprintf(out + n, out_len - n, "%s%s", sep, name)
+                            : std::snprintf(out + n, out_len - n, "%sUnknown fault (bit %d)", sep, b);
+    if (w < 0)
+      break;
+    n += size_t(w);
+  }
+  return n < out_len ? n : out_len - 1;
+}
+
+}  // namespace esphome::delta_bdi

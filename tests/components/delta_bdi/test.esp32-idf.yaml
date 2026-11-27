@@ -1,0 +1,122 @@
+esphome:
+  name: delta-bdi-test
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+logger:
+
+external_components:
+  - source:
+      type: local
+      path: ../../../components
+
+esp32_ble_tracker:
+
+ble_client:
+  - mac_address: "00:11:22:33:44:55"
+    id: inverter
+
+delta_bdi:
+  ble_client_id: inverter
+
+sensor:
+  - platform: delta_bdi
+    grid_power:
+      name: Grid power
+    load_power:
+      name: Home load power
+    solar_power:
+      name: Solar power
+    grid_frequency:
+      name: Grid frequency
+    truck_dc_power:
+      name: Truck DC power
+    truck_dc_voltage:
+      name: Truck DC voltage
+    truck_dc_current:
+      name: Truck DC current
+    battery_charge_power:
+      name: Battery charge power
+    battery_discharge_power:
+      name: Battery discharge power
+    battery_level:
+      name: Battery state of charge
+    battery_health:
+      name: Battery state of health
+    battery_status_code:
+      name: Battery status code
+    data_age:
+      name: Inverter data age
+    dark_start_battery_voltage:
+      name: Dark start battery voltage
+    inverter_state_code:
+      name: Inverter state code
+    op_state_code:
+      name: Inverter op state code
+    grid_presence_code:
+      name: Inverter grid presence code
+
+binary_sensor:
+  - platform: delta_bdi
+    link_connected:
+      name: Inverter link connected
+    fault:
+      name: Inverter fault
+    grid_present:
+      name: Grid present
+    grid_relay_closed:
+      name: Grid relay closed
+    grid_meter_online:
+      name: Grid meter online
+    solar_meter_online:
+      name: Solar meter online
+    cloud_connected:
+      name: Delta cloud connected
+
+text_sensor:
+  - platform: delta_bdi
+    running_mode:
+      name: Running mode
+    grid_status:
+      name: Grid status
+    grid_profile:
+      name: Grid profile
+    battery_state:
+      name: Battery state
+    power_stage_faults:
+      name: Power stage faults
+    grid_safety_faults:
+      name: Grid safety faults
+    energy_management_faults:
+      name: Energy management faults
+    system_faults:
+      name: System faults
+    truck_dc_converter_faults:
+      name: Truck DC converter faults
+    backup_transfer_faults:
+      name: Backup transfer faults
+    battery_faults:
+      name: Battery faults
+    power_stage_fault_code:
+      name: Power stage fault code
+    grid_safety_fault_code:
+      name: Grid safety fault code
+    energy_management_fault_code:
+      name: Energy management fault code
+    system_fault_code:
+      name: System fault code
+    truck_dc_converter_fault_code:
+      name: Truck dc converter fault code
+    backup_transfer_fault_code:
+      name: Backup transfer fault code
+    battery_fault_code:
+      name: Battery fault code
+    unidentified_40390:
+      name: Unidentified 40390
+    unidentified_40392:
+      name: Unidentified 40392
+    unidentified_40396:
+      name: Unidentified 40396

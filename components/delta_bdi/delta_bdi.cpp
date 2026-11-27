@@ -1,0 +1,561 @@
+#include "delta_bdi.h"
+
+#ifdef USE_ESP32
+
+#include <cinttypes>
+#include <cmath>
+#include <cstdio>
+
+#include "esphome/core/hal.h"
+#include "esphome/core/helpers.h"
+#include "esphome/core/log.h"
+
+namespace esphome::delta_bdi {
+
+ESPHOME_LOG_TAG(TAG, "delta_bdi");
+
+static const char *const SERVICE_UUID = "ee6d7170-88c6-11e8-b444-060400ef5315";
+static const char *const WRITE_CHAR_UUID = "ee6d7171-88c6-11e8-b444-060400ef5315";
+static const char *const NOTIFY_CHAR_UUID = "ee6d7172-88c6-11e8-b444-060400ef5315";
+
+// Opening sequence, timed as the app does it: serial-number read at 200 ms, 0x66 handshake at 700 ms, polling from
+// 1.2 s. Without it the E4_BDI (2026-11 firmware) ignores every read and drops the link after ~9 s.
+static constexpr uint32_t OPEN_SERIAL_DELAY_MS = 200;
+static constexpr uint32_t OPEN_HANDSHAKE_DELAY_MS = 700;
+static constexpr uint32_t OPEN_DONE_DELAY_MS = 1200;
+static constexpr uint32_t KEEPALIVE_AFTER_MS = 25000;
+static constexpr uint32_t FRESH_FOR_MS = 30000;
+static constexpr uint32_t FRESHNESS_INTERVAL_MS = 5000;
+static constexpr uint32_t KEEPALIVE_INTERVAL_MS = 1000;
+
+// One request per 500 ms tick, which the E4_BDI accepts as of its 2026-11 firmware. WHB status (grid flags) and
+// running mode get fixed slots every 5 s so outages show quickly; while off grid, truck DC voltage and power do too.
+// One framed-protocol fault word goes every 8 s, and everything else is round-robin (~19 s per register, ~26 s
+// off grid).
+static constexpr uint32_t SCHEDULE_PERIOD = 10;
+static constexpr uint32_t SCHEDULE_WHB_SLOT = 0;
+static constexpr uint32_t SCHEDULE_MODE_SLOT = 5;
+static constexpr uint32_t SCHEDULE_TRUCK_V_SLOT = 2;
+static constexpr uint32_t SCHEDULE_TRUCK_P_SLOT = 7;
+static constexpr uint32_t FRAMED_PERIOD = 16;
+static constexpr uint32_t FRAMED_SLOT = 3;
+
+static constexpr int16_t NOT_AVAILABLE = -1;
+
+void DeltaBdi::setup() {
+  this->set_interval("freshness", FRESHNESS_INTERVAL_MS, [this]() { this->check_freshness_(); });
+  this->set_interval("keepalive", KEEPALIVE_INTERVAL_MS, [this]() { this->check_keepalive_(); });
+}
+
+void DeltaBdi::dump_config() {
+  ESP_LOGCONFIG(TAG, "Delta BDI:");
+  LOG_UPDATE_INTERVAL(this);
+#ifdef USE_SENSOR
+  LOG_SENSOR("  ", "Grid power", this->grid_power_sensor_);
+  LOG_SENSOR("  ", "Load power", this->load_power_sensor_);
+  LOG_SENSOR("  ", "Solar power", this->solar_power_sensor_);
+  LOG_SENSOR("  ", "Grid frequency", this->grid_frequency_sensor_);
+  LOG_SENSOR("  ", "Truck DC power", this->truck_dc_power_sensor_);
+  LOG_SENSOR("  ", "Truck DC voltage", this->truck_dc_voltage_sensor_);
+  LOG_SENSOR("  ", "Truck DC current", this->truck_dc_current_sensor_);
+  LOG_SENSOR("  ", "Battery charge power", this->battery_charge_power_sensor_);
+  LOG_SENSOR("  ", "Battery discharge power", this->battery_discharge_power_sensor_);
+  LOG_SENSOR("  ", "Battery level", this->battery_level_sensor_);
+  LOG_SENSOR("  ", "Battery health", this->battery_health_sensor_);
+  LOG_SENSOR("  ", "Battery status code", this->battery_status_code_sensor_);
+  LOG_SENSOR("  ", "Data age", this->data_age_sensor_);
+  LOG_SENSOR("  ", "Dark start battery voltage", this->dark_start_battery_voltage_sensor_);
+  LOG_SENSOR("  ", "Inverter state code", this->inverter_state_code_sensor_);
+  LOG_SENSOR("  ", "Op state code", this->op_state_code_sensor_);
+  LOG_SENSOR("  ", "Grid presence code", this->grid_presence_code_sensor_);
+#endif
+#ifdef USE_BINARY_SENSOR
+  LOG_BINARY_SENSOR("  ", "Link connected", this->link_connected_binary_sensor_);
+  LOG_BINARY_SENSOR("  ", "Fault", this->fault_binary_sensor_);
+  LOG_BINARY_SENSOR("  ", "Grid present", this->grid_present_binary_sensor_);
+  LOG_BINARY_SENSOR("  ", "Grid relay closed", this->grid_relay_closed_binary_sensor_);
+  LOG_BINARY_SENSOR("  ", "Grid meter online", this->grid_meter_online_binary_sensor_);
+  LOG_BINARY_SENSOR("  ", "Solar meter online", this->solar_meter_online_binary_sensor_);
+  LOG_BINARY_SENSOR("  ", "Cloud connected", this->cloud_connected_binary_sensor_);
+#endif
+#ifdef USE_TEXT_SENSOR
+  LOG_TEXT_SENSOR("  ", "Running mode", this->running_mode_text_sensor_);
+  LOG_TEXT_SENSOR("  ", "Grid status", this->grid_status_text_sensor_);
+  LOG_TEXT_SENSOR("  ", "Grid profile", this->grid_profile_text_sensor_);
+  LOG_TEXT_SENSOR("  ", "Battery state", this->battery_state_text_sensor_);
+  LOG_TEXT_SENSOR("  ", "Power stage faults", this->power_stage_faults_text_sensor_);
+  LOG_TEXT_SENSOR("  ", "Grid safety faults", this->grid_safety_faults_text_sensor_);
+  LOG_TEXT_SENSOR("  ", "Energy management faults", this->energy_management_faults_text_sensor_);
+  LOG_TEXT_SENSOR("  ", "System faults", this->system_faults_text_sensor_);
+  LOG_TEXT_SENSOR("  ", "Truck DC converter faults", this->truck_dc_converter_faults_text_sensor_);
+  LOG_TEXT_SENSOR("  ", "Backup transfer faults", this->backup_transfer_faults_text_sensor_);
+  LOG_TEXT_SENSOR("  ", "Battery faults", this->battery_faults_text_sensor_);
+  LOG_TEXT_SENSOR("  ", "Power stage fault code", this->power_stage_fault_code_text_sensor_);
+  LOG_TEXT_SENSOR("  ", "Grid safety fault code", this->grid_safety_fault_code_text_sensor_);
+  LOG_TEXT_SENSOR("  ", "Energy management fault code", this->energy_management_fault_code_text_sensor_);
+  LOG_TEXT_SENSOR("  ", "System fault code", this->system_fault_code_text_sensor_);
+  LOG_TEXT_SENSOR("  ", "Truck dc converter fault code", this->truck_dc_converter_fault_code_text_sensor_);
+  LOG_TEXT_SENSOR("  ", "Backup transfer fault code", this->backup_transfer_fault_code_text_sensor_);
+  LOG_TEXT_SENSOR("  ", "Battery fault code", this->battery_fault_code_text_sensor_);
+  LOG_TEXT_SENSOR("  ", "Unidentified 40390", this->unidentified_40390_text_sensor_);
+  LOG_TEXT_SENSOR("  ", "Unidentified 40392", this->unidentified_40392_text_sensor_);
+  LOG_TEXT_SENSOR("  ", "Unidentified 40396", this->unidentified_40396_text_sensor_);
+#endif
+}
+
+bool DeltaBdi::is_fresh() const { return this->last_good_ms_ != 0 && millis() - this->last_good_ms_ < FRESH_FOR_MS; }
+
+bool DeltaBdi::send_(const Frame &frame) {
+  if (frame.empty()) {
+    ESP_LOGW(TAG, "Refused to send a frame that is not on the allowlist");
+    return false;
+  }
+  if (this->write_handle_ == 0)
+    return false;
+  this->reassembler_.reset();
+  ESP_LOGV(TAG, "tx %s", format_hex_pretty(frame.data, frame.len).c_str());
+  esp_err_t err = esp_ble_gattc_write_char(this->parent_->get_gattc_if(), this->parent_->get_conn_id(),
+                                           this->write_handle_, frame.len, const_cast<uint8_t *>(frame.data),
+                                           ESP_GATT_WRITE_TYPE_NO_RSP, ESP_GATT_AUTH_REQ_NONE);
+  if (err != ESP_OK) {
+    ESP_LOGW(TAG, "write_char failed: %d", err);
+    return false;
+  }
+  return true;
+}
+
+void DeltaBdi::update() {
+  if (!this->link_up_)
+    return;
+  uint32_t t = ++this->tick_;
+  if (t % FRAMED_PERIOD == FRAMED_SLOT)
+    this->framed_due_ = true;
+  uint32_t slot = t % SCHEDULE_PERIOD;
+  if (slot == SCHEDULE_WHB_SLOT || slot == SCHEDULE_MODE_SLOT) {
+    this->send_(read_frame(slot == SCHEDULE_WHB_SLOT ? REG_WHB_STATUS : REG_RUNNING_MODE));
+    return;
+  }
+  bool off_grid = this->have_whb_ && !(this->whb_ & WHB_GRID_RELAY_CLOSED);
+  if (off_grid && (slot == SCHEDULE_TRUCK_V_SLOT || slot == SCHEDULE_TRUCK_P_SLOT)) {
+    this->send_(read_frame(slot == SCHEDULE_TRUCK_V_SLOT ? REG_TRUCK_DC_VOLTAGE : REG_TRUCK_DC_POWER));
+    return;
+  }
+  if (this->framed_due_) {
+    this->framed_due_ = false;
+    const FramedSpec &l = FRAMED_FAULT_READS[this->next_framed_];
+    this->next_framed_ = (this->next_framed_ + 1) % FRAMED_FAULT_READS_COUNT;
+    this->send_(framed_request(l.cmd, l.sub));
+    return;
+  }
+  const ReadSpec &r = POLL_READS[this->next_read_];
+  this->next_read_ = (this->next_read_ + 1) % POLL_READS_COUNT;
+  this->send_(read_frame(r.addr));
+}
+
+void DeltaBdi::start_opening_() {
+  this->last_rx_ms_ = millis();
+  this->set_timeout("open_serial", OPEN_SERIAL_DELAY_MS,
+                    [this]() { this->send_(framed_request(FRAMED_SERIAL.cmd, FRAMED_SERIAL.sub)); });
+  this->set_timeout("open_handshake", OPEN_HANDSHAKE_DELAY_MS, [this]() { this->send_(handshake_frame()); });
+  this->set_timeout("open_done", OPEN_DONE_DELAY_MS, [this]() {
+    this->link_up_ = true;
+    ESP_LOGI(TAG, "Link open; polling");
+  });
+}
+
+void DeltaBdi::reset_link_() {
+  this->cancel_timeout("open_serial");
+  this->cancel_timeout("open_handshake");
+  this->cancel_timeout("open_done");
+  this->link_up_ = false;
+  this->stale_ = true;
+  this->notify_handle_ = 0;
+  this->write_handle_ = 0;
+  this->reassembler_.reset();
+#ifdef USE_BINARY_SENSOR
+  PUBLISH_STATE(this->link_connected_binary_sensor_, false);
+#endif
+}
+
+// Stale, not unavailable: values are held when replies stop. "Link connected" (a good reply within 30 s) and
+// "data age" tell HA how stale they are.
+void DeltaBdi::check_freshness_() {
+  bool fresh = this->is_fresh();
+#ifdef USE_SENSOR
+  PUBLISH_STATE(this->data_age_sensor_, this->last_good_ms_ != 0 ? (millis() - this->last_good_ms_) / 1000.0f : NAN);
+#endif
+#ifdef USE_BINARY_SENSOR
+  PUBLISH_STATE(this->link_connected_binary_sensor_, fresh);
+#endif
+  if (!fresh)
+    this->stale_ = true;
+}
+
+void DeltaBdi::check_keepalive_() {
+  if (!this->link_up_ || millis() - this->last_rx_ms_ < KEEPALIVE_AFTER_MS)
+    return;
+  this->last_rx_ms_ = millis();
+  ESP_LOGD(TAG, "Keep-alive");
+  this->send_(framed_request(FRAMED_KEEPALIVE.cmd, FRAMED_KEEPALIVE.sub));
+}
+
+void DeltaBdi::gattc_event_handler(esp_gattc_cb_event_t event, esp_gatt_if_t gattc_if,
+                                   esp_ble_gattc_cb_param_t *param) {
+  switch (event) {
+    case ESP_GATTC_DISCONNECT_EVT:
+      this->reset_link_();
+      this->node_state = espbt::ClientState::IDLE;
+      break;
+    case ESP_GATTC_SEARCH_CMPL_EVT: {
+      auto service = espbt::ESPBTUUID::from_raw(SERVICE_UUID);
+      auto *write_chr = this->parent_->get_characteristic(service, espbt::ESPBTUUID::from_raw(WRITE_CHAR_UUID));
+      auto *notify_chr = this->parent_->get_characteristic(service, espbt::ESPBTUUID::from_raw(NOTIFY_CHAR_UUID));
+      if (write_chr == nullptr || notify_chr == nullptr) {
+        ESP_LOGE(TAG, "Delta service not found; is this a Delta BDI?");
+        break;
+      }
+      this->write_handle_ = write_chr->handle;
+      this->notify_handle_ = notify_chr->handle;
+      esp_err_t err = this->parent_->register_for_notify(this->notify_handle_);
+      if (err != ESP_OK)
+        ESP_LOGW(TAG, "register_for_notify failed: %d", err);
+      break;
+    }
+    case ESP_GATTC_REG_FOR_NOTIFY_EVT:
+      if (param->reg_for_notify.handle != this->notify_handle_)
+        break;
+      if (param->reg_for_notify.status != ESP_GATT_OK) {
+        ESP_LOGW(TAG, "Notify registration failed: %d", param->reg_for_notify.status);
+        break;
+      }
+      this->node_state = espbt::ClientState::ESTABLISHED;
+      this->start_opening_();
+      break;
+    case ESP_GATTC_NOTIFY_EVT: {
+      if (param->notify.handle != this->notify_handle_)
+        break;
+      this->last_rx_ms_ = millis();
+      ESP_LOGV(TAG, "rx %s", format_hex_pretty(param->notify.value, param->notify.value_len).c_str());
+      Reply reply = this->reassembler_.feed(param->notify.value, param->notify.value_len);
+      this->handle_reply_(reply);
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+void DeltaBdi::handle_reply_(const Reply &reply) {
+  if (reply.kind == ReplyKind::READ || reply.kind == ReplyKind::FRAMED) {
+    this->last_good_ms_ = millis();
+    if (this->stale_) {
+      this->stale_ = false;
+#ifdef USE_BINARY_SENSOR
+      PUBLISH_STATE(this->link_connected_binary_sensor_, true);
+#endif
+    }
+  }
+  switch (reply.kind) {
+    case ReplyKind::READ:
+      ESP_LOGD(TAG, "Register %u = %" PRIu32, reply.addr, reply.value);
+      this->handle_read_(reply.addr, reply.value);
+      break;
+    case ReplyKind::FRAMED:
+    case ReplyKind::FRAMED_NAK:
+      this->handle_framed_(reply);
+      break;
+    case ReplyKind::WRITE_ACK:
+      ESP_LOGI(TAG, "Write acknowledged: register %u = %" PRIu32, reply.addr, reply.value);
+      break;
+    case ReplyKind::EXCEPTION:
+      ESP_LOGE(TAG, "Inverter refused function 0x%02X: exception %" PRIu32, reply.fn, reply.value);
+      break;
+    default:
+      break;
+  }
+}
+
+void DeltaBdi::set_fault_(FaultWord word, uint32_t bits) {
+  if (bits != 0) {
+    this->fault_words_ |= 1u << word;
+  } else {
+    this->fault_words_ &= ~(1u << word);
+  }
+#ifdef USE_BINARY_SENSOR
+  PUBLISH_STATE(this->fault_binary_sensor_, this->fault_words_ != 0);
+#endif
+#ifdef USE_TEXT_SENSOR
+  text_sensor::TextSensor *sensor = nullptr;
+  switch (word) {
+    case FAULT_POWER_STAGE:
+      sensor = this->power_stage_fault_code_text_sensor_;
+      break;
+    case FAULT_GRID_SAFETY:
+      sensor = this->grid_safety_fault_code_text_sensor_;
+      break;
+    case FAULT_ENERGY_MANAGEMENT:
+      sensor = this->energy_management_fault_code_text_sensor_;
+      break;
+    case FAULT_SYSTEM:
+      sensor = this->system_fault_code_text_sensor_;
+      break;
+    case FAULT_TRUCK_DC:
+      sensor = this->truck_dc_converter_fault_code_text_sensor_;
+      break;
+    case FAULT_BACKUP_TRANSFER:
+      sensor = this->backup_transfer_fault_code_text_sensor_;
+      break;
+    case FAULT_BATTERY:
+      sensor = this->battery_fault_code_text_sensor_;
+      break;
+  }
+  if (sensor != nullptr) {
+    char buf[12];
+    snprintf(buf, sizeof(buf), "%" PRIu32, bits);
+    sensor->publish_state(buf);
+  }
+#endif
+}
+
+void DeltaBdi::update_grid_status_() {
+  if (!this->have_whb_)
+    return;
+  GridStatus status = grid_status(this->whb_, this->grid_w_, this->truck_w_, this->truck_decivolts_);
+  if (status == this->grid_status_ && this->grid_status_known_)
+    return;
+  this->grid_status_ = status;
+  this->grid_status_known_ = true;
+  ESP_LOGI(TAG, "Grid status: %s", grid_status_name(status));
+#ifdef USE_TEXT_SENSOR
+  PUBLISH_STATE(this->grid_status_text_sensor_, grid_status_name(status));
+#endif
+}
+
+#ifdef USE_TEXT_SENSOR
+void DeltaBdi::publish_fault_text_(text_sensor::TextSensor *sensor, const char *const *names, uint32_t bits) {
+  if (sensor == nullptr)
+    return;
+  char buf[256];
+  format_fault_bits(names, bits, buf, sizeof(buf));
+  sensor->publish_state(buf);
+}
+
+void DeltaBdi::publish_code_text_(text_sensor::TextSensor *sensor, const char *name, uint32_t code) {
+  if (sensor == nullptr)
+    return;
+  char buf[48];
+  if (name != nullptr) {
+    snprintf(buf, sizeof(buf), "%s", name);
+  } else {
+    snprintf(buf, sizeof(buf), "Code %" PRIu32, code);
+  }
+  sensor->publish_state(buf);
+}
+#endif
+
+void DeltaBdi::observe_unidentified_(size_t index, uint16_t addr, uint32_t value) {
+  if (!this->unidentified_seen_[index]) {
+    ESP_LOGI(TAG, "Unidentified register %u = %" PRIu32, addr, value);
+  } else if (value != this->unidentified_last_[index]) {
+    ESP_LOGW(TAG, "Unidentified register %u changed: %" PRIu32 " (0x%08" PRIX32 ") -> %" PRIu32 " (0x%08" PRIX32 ")",
+             addr, this->unidentified_last_[index], this->unidentified_last_[index], value, value);
+  }
+  this->unidentified_seen_[index] = true;
+  this->unidentified_last_[index] = value;
+#ifdef USE_TEXT_SENSOR
+  text_sensor::TextSensor *sensors[] = {this->unidentified_40390_text_sensor_, this->unidentified_40392_text_sensor_,
+                                        this->unidentified_40396_text_sensor_};
+  if (sensors[index] != nullptr) {
+    char buf[12];
+    snprintf(buf, sizeof(buf), "%" PRIu32, value);
+    sensors[index]->publish_state(buf);
+  }
+#endif
+}
+
+void DeltaBdi::handle_read_(uint16_t addr, uint32_t value) {
+  auto s16 = static_cast<int16_t>(value & 0xFFFF);
+  switch (addr) {
+#ifdef USE_SENSOR
+    case REG_GRID_POWER:
+      PUBLISH_STATE(this->grid_power_sensor_, s16);
+      break;
+    case REG_SOLAR_POWER:
+      PUBLISH_STATE(this->solar_power_sensor_, s16);
+      break;
+    case REG_LOAD_POWER:
+      PUBLISH_STATE(this->load_power_sensor_, value);
+      break;
+    case REG_GRID_FREQUENCY:
+      PUBLISH_STATE(this->grid_frequency_sensor_, value / 100.0f);
+      break;
+    case REG_TRUCK_DC_VOLTAGE:
+      PUBLISH_STATE(this->truck_dc_voltage_sensor_, s16 == NOT_AVAILABLE ? NAN : s16 / 10.0f);
+      break;
+    case REG_TRUCK_DC_CURRENT:
+      PUBLISH_STATE(this->truck_dc_current_sensor_, s16 == NOT_AVAILABLE ? NAN : s16 / 10.0f);
+      break;
+    case REG_TRUCK_DC_POWER:
+      PUBLISH_STATE(this->truck_dc_power_sensor_, s16 == NOT_AVAILABLE ? NAN : static_cast<float>(s16));
+      break;
+    case REG_BATTERY_STATUS:
+      PUBLISH_STATE(this->battery_status_code_sensor_, value);
+      break;
+    case REG_BATTERY_CHARGE_POWER:
+      PUBLISH_STATE(this->battery_charge_power_sensor_, s16);
+      break;
+    case REG_BATTERY_DISCHARGE_POWER:
+      PUBLISH_STATE(this->battery_discharge_power_sensor_, s16);
+      break;
+    case REG_BATTERY_SOC:
+      PUBLISH_STATE(this->battery_level_sensor_, value);
+      break;
+    case REG_BATTERY_SOH:
+      PUBLISH_STATE(this->battery_health_sensor_, value);
+      break;
+    case REG_DARK_START_VOLTAGE:
+      PUBLISH_STATE(this->dark_start_battery_voltage_sensor_, value / 1000.0f);
+      break;
+    case REG_INVERTER_STATE:
+      PUBLISH_STATE(this->inverter_state_code_sensor_, value);
+      break;
+    case REG_OP_STATE:
+      PUBLISH_STATE(this->op_state_code_sensor_, value);
+      break;
+    case REG_GRID_PRESENCE:
+      PUBLISH_STATE(this->grid_presence_code_sensor_, value);
+      break;
+#endif
+#ifdef USE_BINARY_SENSOR
+    case REG_SOLAR_METER_STATUS:
+      PUBLISH_STATE(this->solar_meter_online_binary_sensor_, value == 1);
+      break;
+    case REG_GRID_METER_STATUS:
+      PUBLISH_STATE(this->grid_meter_online_binary_sensor_, value == 1);
+      break;
+    case REG_CLOUD_STATE:
+      PUBLISH_STATE(this->cloud_connected_binary_sensor_, (value & CLOUD_CONNECTED) != 0);
+      break;
+#endif
+#ifdef USE_TEXT_SENSOR
+    case REG_RUNNING_MODE:
+      this->publish_code_text_(this->running_mode_text_sensor_, running_mode_name(value), value);
+      break;
+    case REG_BATTERY_STATE:
+      this->publish_code_text_(this->battery_state_text_sensor_, battery_state_name(value), value);
+      break;
+    case REG_UTILITY_CODE:
+      this->publish_code_text_(this->grid_profile_text_sensor_, utility_code_name(value), value);
+      break;
+#endif
+    case REG_UNIDENTIFIED_40390:
+      this->observe_unidentified_(0, addr, value);
+      break;
+    case REG_UNIDENTIFIED_40392:
+      this->observe_unidentified_(1, addr, value);
+      break;
+    case REG_UNIDENTIFIED_40396:
+      this->observe_unidentified_(2, addr, value);
+      break;
+    default:
+      break;
+  }
+  switch (addr) {
+    case REG_GRID_POWER:
+      this->grid_w_ = s16;
+      this->update_grid_status_();
+      break;
+    case REG_TRUCK_DC_POWER:
+      this->truck_w_ = s16;
+      this->update_grid_status_();
+      break;
+    case REG_TRUCK_DC_VOLTAGE:
+      this->truck_decivolts_ = s16;
+      this->update_grid_status_();
+      break;
+    case REG_BATTERY_FAULTS:
+      this->set_fault_(FAULT_BATTERY, value);
+#ifdef USE_TEXT_SENSOR
+      this->publish_fault_text_(this->battery_faults_text_sensor_, FAULT_NAMES_BATTERY, value);
+#endif
+      break;
+    case REG_D2D_FAULTS:
+      this->set_fault_(FAULT_TRUCK_DC, value);
+#ifdef USE_TEXT_SENSOR
+      this->publish_fault_text_(this->truck_dc_converter_faults_text_sensor_, FAULT_NAMES_TRUCK_DC, value);
+#endif
+      break;
+    case REG_WHB_STATUS:
+      this->whb_ = value;
+      this->have_whb_ = true;
+      this->update_grid_status_();
+      this->set_fault_(FAULT_BACKUP_TRANSFER, value & WHB_FAULT_MASK);
+#ifdef USE_TEXT_SENSOR
+      this->publish_fault_text_(this->backup_transfer_faults_text_sensor_, FAULT_NAMES_BACKUP_TRANSFER,
+                                value & WHB_FAULT_MASK);
+#endif
+#ifdef USE_BINARY_SENSOR
+      PUBLISH_STATE(this->grid_present_binary_sensor_, (value & WHB_GRID_PRESENT) != 0);
+      PUBLISH_STATE(this->grid_relay_closed_binary_sensor_, (value & WHB_GRID_RELAY_CLOSED) != 0);
+#endif
+      break;
+    default:
+      break;
+  }
+}
+
+// The E4_BDI (2026-11 firmware) refuses the power-stage (121/2) and grid-safety (121/3) fault reads the app polls,
+// replying with a NAK (negative acknowledgement). Publish "Not reported by inverter" rather than guess "None".
+void DeltaBdi::handle_framed_(const Reply &reply) {
+  struct Map {
+    FramedSpec spec;
+    FaultWord word;
+    const char *const *names;
+  };
+  static const Map MAP[] = {
+      {FRAMED_POWER_FAULTS, FAULT_POWER_STAGE, FAULT_NAMES_POWER_STAGE},
+      {FRAMED_SAFETY_FAULTS, FAULT_GRID_SAFETY, FAULT_NAMES_GRID_SAFETY},
+      {FRAMED_EMS_FAULTS, FAULT_ENERGY_MANAGEMENT, FAULT_NAMES_ENERGY_MANAGEMENT},
+      {FRAMED_SYSTEM_FAULTS, FAULT_SYSTEM, FAULT_NAMES_SYSTEM},
+  };
+  for (const auto &m : MAP) {
+    if (m.spec.cmd != reply.fn || m.spec.sub != reply.sub)
+      continue;
+#ifdef USE_TEXT_SENSOR
+    text_sensor::TextSensor *sensor = nullptr;
+    switch (m.word) {
+      case FAULT_POWER_STAGE:
+        sensor = this->power_stage_faults_text_sensor_;
+        break;
+      case FAULT_GRID_SAFETY:
+        sensor = this->grid_safety_faults_text_sensor_;
+        break;
+      case FAULT_ENERGY_MANAGEMENT:
+        sensor = this->energy_management_faults_text_sensor_;
+        break;
+      case FAULT_SYSTEM:
+        sensor = this->system_faults_text_sensor_;
+        break;
+      default:
+        break;
+    }
+#endif
+    if (reply.kind == ReplyKind::FRAMED_NAK) {
+      ESP_LOGD(TAG, "Framed read %u/%u not reported by this inverter", reply.fn, reply.sub);
+#ifdef USE_TEXT_SENSOR
+      PUBLISH_STATE(sensor, "Not reported by inverter");
+#endif
+      return;
+    }
+    this->set_fault_(m.word, reply.value);
+#ifdef USE_TEXT_SENSOR
+    this->publish_fault_text_(sensor, m.names, reply.value);
+#endif
+    return;
+  }
+  ESP_LOGD(TAG, "Framed read %u/%u = 0x%" PRIX32, reply.fn, reply.sub, reply.value);
+}
+
+}  // namespace esphome::delta_bdi
+
+#endif  // USE_ESP32

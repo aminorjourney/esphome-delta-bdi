@@ -1,0 +1,144 @@
+#pragma once
+
+#ifdef USE_ESP32
+
+#include <esp_gattc_api.h>
+
+#include "esphome/components/ble_client/ble_client.h"
+#include "esphome/components/esp32_ble_tracker/esp32_ble_tracker.h"
+#include "esphome/core/component.h"
+
+#ifdef USE_SENSOR
+#include "esphome/components/sensor/sensor.h"
+#endif
+#ifdef USE_BINARY_SENSOR
+#include "esphome/components/binary_sensor/binary_sensor.h"
+#endif
+#ifdef USE_TEXT_SENSOR
+#include "esphome/components/text_sensor/text_sensor.h"
+#endif
+
+#include "protocol.h"
+
+namespace esphome::delta_bdi {
+
+namespace espbt = esphome::esp32_ble_tracker;
+
+// Hub for one inverter: owns the BLE link, opening sequence, request pacing, keep-alive and data freshness.
+// It never builds frames itself (see protocol.h). When the link drops, entities keep their last good value.
+class DeltaBdi : public ble_client::BLEClientNode, public PollingComponent {
+#ifdef USE_SENSOR
+  SUB_SENSOR(grid_power)
+  SUB_SENSOR(load_power)
+  SUB_SENSOR(solar_power)
+  SUB_SENSOR(grid_frequency)
+  SUB_SENSOR(truck_dc_power)
+  SUB_SENSOR(truck_dc_voltage)
+  SUB_SENSOR(truck_dc_current)
+  SUB_SENSOR(battery_charge_power)
+  SUB_SENSOR(battery_discharge_power)
+  SUB_SENSOR(battery_level)
+  SUB_SENSOR(battery_health)
+  SUB_SENSOR(battery_status_code)
+  SUB_SENSOR(data_age)
+  SUB_SENSOR(dark_start_battery_voltage)
+  SUB_SENSOR(inverter_state_code)
+  SUB_SENSOR(op_state_code)
+  SUB_SENSOR(grid_presence_code)
+#endif
+#ifdef USE_BINARY_SENSOR
+  SUB_BINARY_SENSOR(link_connected)
+  SUB_BINARY_SENSOR(fault)
+  SUB_BINARY_SENSOR(grid_present)
+  SUB_BINARY_SENSOR(grid_relay_closed)
+  SUB_BINARY_SENSOR(grid_meter_online)
+  SUB_BINARY_SENSOR(solar_meter_online)
+  SUB_BINARY_SENSOR(cloud_connected)
+#endif
+#ifdef USE_TEXT_SENSOR
+  SUB_TEXT_SENSOR(running_mode)
+  SUB_TEXT_SENSOR(grid_status)
+  SUB_TEXT_SENSOR(grid_profile)
+  SUB_TEXT_SENSOR(battery_state)
+  SUB_TEXT_SENSOR(power_stage_faults)
+  SUB_TEXT_SENSOR(grid_safety_faults)
+  SUB_TEXT_SENSOR(energy_management_faults)
+  SUB_TEXT_SENSOR(system_faults)
+  SUB_TEXT_SENSOR(truck_dc_converter_faults)
+  SUB_TEXT_SENSOR(backup_transfer_faults)
+  SUB_TEXT_SENSOR(battery_faults)
+  SUB_TEXT_SENSOR(power_stage_fault_code)
+  SUB_TEXT_SENSOR(grid_safety_fault_code)
+  SUB_TEXT_SENSOR(energy_management_fault_code)
+  SUB_TEXT_SENSOR(system_fault_code)
+  SUB_TEXT_SENSOR(truck_dc_converter_fault_code)
+  SUB_TEXT_SENSOR(backup_transfer_fault_code)
+  SUB_TEXT_SENSOR(battery_fault_code)
+  SUB_TEXT_SENSOR(unidentified_40390)
+  SUB_TEXT_SENSOR(unidentified_40392)
+  SUB_TEXT_SENSOR(unidentified_40396)
+#endif
+
+ public:
+  void setup() override;
+  void update() override;
+  void dump_config() override;
+  void gattc_event_handler(esp_gattc_cb_event_t event, esp_gatt_if_t gattc_if,
+                           esp_ble_gattc_cb_param_t *param) override;
+
+  bool is_link_up() const { return this->link_up_; }
+  bool is_fresh() const;
+
+ protected:
+  enum FaultWord : uint8_t {
+    FAULT_POWER_STAGE,
+    FAULT_GRID_SAFETY,
+    FAULT_ENERGY_MANAGEMENT,
+    FAULT_SYSTEM,
+    FAULT_BATTERY,
+    FAULT_TRUCK_DC,
+    FAULT_BACKUP_TRANSFER,
+  };
+
+  bool send_(const Frame &frame);
+  void start_opening_();
+  void reset_link_();
+  void check_freshness_();
+  void check_keepalive_();
+  void handle_reply_(const Reply &reply);
+  void handle_read_(uint16_t addr, uint32_t value);
+  void handle_framed_(const Reply &reply);
+  void set_fault_(FaultWord word, uint32_t bits);
+  void update_grid_status_();
+  void observe_unidentified_(size_t index, uint16_t addr, uint32_t value);
+#ifdef USE_TEXT_SENSOR
+  void publish_fault_text_(text_sensor::TextSensor *sensor, const char *const *names, uint32_t bits);
+  void publish_code_text_(text_sensor::TextSensor *sensor, const char *name, uint32_t code);
+#endif
+
+  Reassembler reassembler_;
+  uint16_t notify_handle_{0};
+  uint16_t write_handle_{0};
+  bool link_up_{false};
+  bool stale_{true};
+  uint32_t tick_{0};
+  size_t next_read_{0};
+  size_t next_framed_{0};
+  bool framed_due_{false};
+  uint32_t last_rx_ms_{0};
+  uint32_t last_good_ms_{0};
+  uint32_t fault_words_{0};
+  uint32_t whb_{0};
+  int16_t grid_w_{0};
+  int16_t truck_w_{0};
+  int16_t truck_decivolts_{0};
+  bool have_whb_{false};
+  GridStatus grid_status_{GridStatus::UNKNOWN};
+  bool grid_status_known_{false};
+  uint32_t unidentified_last_[3]{};
+  bool unidentified_seen_[3]{};
+};
+
+}  // namespace esphome::delta_bdi
+
+#endif  // USE_ESP32

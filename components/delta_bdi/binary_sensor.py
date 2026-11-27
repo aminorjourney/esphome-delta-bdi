@@ -1,0 +1,54 @@
+import esphome.codegen as cg
+from esphome.components import binary_sensor
+import esphome.config_validation as cv
+from esphome.const import (
+    DEVICE_CLASS_CONNECTIVITY,
+    DEVICE_CLASS_POWER,
+    DEVICE_CLASS_PROBLEM,
+    ENTITY_CATEGORY_DIAGNOSTIC,
+)
+from esphome.types import ConfigType
+
+from . import CONF_DELTA_BDI_ID, DELTA_BDI_COMPONENT_SCHEMA
+
+DEPENDENCIES = ["delta_bdi"]
+
+BINARY_SENSORS = {
+    "link_connected": binary_sensor.binary_sensor_schema(
+        device_class=DEVICE_CLASS_CONNECTIVITY,
+        entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
+    ),
+    "fault": binary_sensor.binary_sensor_schema(
+        device_class=DEVICE_CLASS_PROBLEM,
+    ),
+    "grid_present": binary_sensor.binary_sensor_schema(
+        device_class=DEVICE_CLASS_POWER,
+    ),
+    "grid_relay_closed": binary_sensor.binary_sensor_schema(
+        icon="mdi:electric-switch-closed",
+    ),
+    "grid_meter_online": binary_sensor.binary_sensor_schema(
+        device_class=DEVICE_CLASS_CONNECTIVITY,
+        entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
+    ),
+    "solar_meter_online": binary_sensor.binary_sensor_schema(
+        device_class=DEVICE_CLASS_CONNECTIVITY,
+        entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
+    ),
+    "cloud_connected": binary_sensor.binary_sensor_schema(
+        device_class=DEVICE_CLASS_CONNECTIVITY,
+        entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
+    ),
+}
+
+CONFIG_SCHEMA = DELTA_BDI_COMPONENT_SCHEMA.extend(
+    {cv.Optional(key): schema for key, schema in BINARY_SENSORS.items()}
+)
+
+
+async def to_code(config: ConfigType) -> None:
+    hub = await cg.get_variable(config[CONF_DELTA_BDI_ID])
+    for key in BINARY_SENSORS:
+        if conf := config.get(key):
+            sens = await binary_sensor.new_binary_sensor(conf)
+            cg.add(getattr(hub, f"set_{key}_binary_sensor")(sens))

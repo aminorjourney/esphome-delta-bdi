@@ -1,0 +1,5 @@
+.work/
+.esphome/
+secrets.yaml
+__pycache__/
+.DS_Store

@@ -1,0 +1,212 @@
+# Every reading for a Ford Home Integration System. Controls are off. To turn them on, uncomment a tier under delta_bdi
+# and its entities below, after reading what Caution and Danger mean.
+esphome:
+  name: delta-bdi
+  friendly_name: Delta BDI
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+logger:
+
+api:
+  encryption:
+    key: !secret api_key
+
+ota:
+  - platform: esphome
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+external_components:
+  - source: github://aminorjourney/esphome-delta-bdi
+    components: [delta_bdi]
+
+esp32_ble_tracker:
+
+ble_client:
+  - mac_address: AA:BB:CC:DD:EE:FF
+    id: inverter
+
+delta_bdi:
+  ble_client_id: inverter
+  # caution_controls: true
+  # danger_controls:
+  #   actions: [zero_export, utility_code, disable_ems]
+  #   i_understand: "This can disable my inverter or break my grid connection"
+
+sensor:
+  - platform: delta_bdi
+    grid_power:
+      name: Grid power
+    load_power:
+      name: Home load power
+    solar_power:
+      name: Solar power
+    grid_frequency:
+      name: Grid frequency
+    truck_dc_power:
+      name: Truck DC power
+    truck_dc_voltage:
+      name: Truck DC voltage
+    truck_dc_current:
+      name: Truck DC current
+    battery_charge_power:
+      name: Battery charge power
+    battery_discharge_power:
+      name: Battery discharge power
+    battery_level:
+      name: Battery level
+    battery_health:
+      name: Battery health
+    battery_status_code:
+      name: Battery status code
+    dark_start_battery_voltage:
+      name: Dark Start Battery voltage
+    inverter_state_code:
+      name: Inverter state code
+    op_state_code:
+      name: Operating state code
+    grid_presence_code:
+      name: Grid presence code
+    busbar_rating:
+      name: Busbar rating
+    data_age:
+      name: Data age
+  # Link signal comes from ESPHome's own ble_client sensor.
+  - platform: ble_client
+    ble_client_id: inverter
+    type: rssi
+    name: Link signal
+
+binary_sensor:
+  - platform: delta_bdi
+    link_connected:
+      name: Link connected
+    fault:
+      name: Fault
+    grid_present:
+      name: Grid present
+    grid_relay_closed:
+      name: Grid relay closed
+    grid_meter_online:
+      name: Grid meter online
+    solar_meter_online:
+      name: Solar meter online
+    cloud_connected:
+      name: Delta cloud connected
+    battery_installed:
+      name: Battery installed
+
+text_sensor:
+  - platform: delta_bdi
+    running_mode:
+      name: Running mode
+    grid_status:
+      name: Grid status
+    grid_profile:
+      name: Grid profile
+    battery_state:
+      name: Battery state
+    power_stage_faults:
+      name: Power stage faults
+    grid_safety_faults:
+      name: Grid safety faults
+    energy_management_faults:
+      name: Energy management faults
+    system_faults:
+      name: System faults
+    truck_dc_converter_faults:
+      name: Truck DC converter faults
+    backup_transfer_faults:
+      name: Backup transfer faults
+    battery_faults:
+      name: Battery faults
+    power_stage_fault_code:
+      name: Power stage fault code
+    grid_safety_fault_code:
+      name: Grid safety fault code
+    energy_management_fault_code:
+      name: Energy management fault code
+    system_fault_code:
+      name: System fault code
+    truck_dc_converter_fault_code:
+      name: Truck DC converter fault code
+    backup_transfer_fault_code:
+      name: Backup transfer fault code
+    battery_fault_code:
+      name: Battery fault code
+    model:
+      name: Model
+    system_version:
+      name: System version
+    power_version:
+      name: Power version
+    safety_version:
+      name: Safety version
+    d2d_version:
+      name: D2D version
+    whb_version:
+      name: WHB version
+    installation_type:
+      name: Installation type
+    fingerprint:
+      name: Fingerprint
+    # control_status:
+    #   name: Control status
+    # danger_prompt:
+    #   name: Danger prompt
+
+# Inverter link: turn this off to let M Professional connect to the inverter. Turn it back on afterwards.
+switch:
+  - platform: ble_client
+    ble_client_id: inverter
+    name: Inverter link
+  # - platform: delta_bdi
+  #   acknowledge_risk:
+  #     name: Acknowledge risk
+  #   sleep_mode:
+  #     name: Sleep mode
+  #   solar_only:
+  #     name: Solar only
+
+# number:
+#   - platform: delta_bdi
+#     backup_reserve:
+#       name: Backup reserve
+#     protection_limit:
+#       name: Protection limit
+#     export_limit:
+#       name: Export limit
+#     max_charge_rate:
+#       name: Max charge rate
+#     max_discharge_rate:
+#       name: Max discharge rate
+
+# select:
+#   - platform: delta_bdi
+#     operating_mode:
+#       name: Operating mode
+#     danger_action:
+#       name: Danger action
+
+# datetime:
+#   - platform: delta_bdi
+#     self_consumption_start:
+#       name: Self-consumption start
+#     self_consumption_end:
+#       name: Self-consumption end
+
+# button:
+#   - platform: delta_bdi
+#     dark_start_shutdown:
+#       name: Shut down Dark Start Battery
+
+# text:
+#   - platform: delta_bdi
+#     danger_confirm:
+#       name: Danger confirm

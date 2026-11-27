@@ -1,0 +1,62 @@
+# Read-only, with the most useful sensors. Change the MAC (from find-mac.yaml) and the board to match your ESP32.
+esphome:
+  name: delta-bdi
+  friendly_name: Delta BDI
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+logger:
+
+api:
+  encryption:
+    key: !secret api_key
+
+ota:
+  - platform: esphome
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+external_components:
+  - source: github://aminorjourney/esphome-delta-bdi
+    components: [delta_bdi]
+
+esp32_ble_tracker:
+
+ble_client:
+  - mac_address: AA:BB:CC:DD:EE:FF
+    id: inverter
+
+delta_bdi:
+  ble_client_id: inverter
+
+sensor:
+  - platform: delta_bdi
+    grid_power:
+      name: Grid power
+    load_power:
+      name: Home load power
+    solar_power:
+      name: Solar power
+    truck_dc_power:
+      name: Truck DC power
+
+binary_sensor:
+  - platform: delta_bdi
+    link_connected:
+      name: Link connected
+    fault:
+      name: Fault
+    grid_present:
+      name: Grid present
+
+text_sensor:
+  - platform: delta_bdi
+    grid_status:
+      name: Grid status
+    running_mode:
+      name: Running mode

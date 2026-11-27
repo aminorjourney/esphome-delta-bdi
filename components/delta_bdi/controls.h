@@ -2,7 +2,7 @@
 
 #include "esphome/core/defines.h"
 
-#if defined(USE_ESP32) && defined(USE_DELTA_BDI_CLIENT) && defined(USE_DELTA_BDI_CAUTION)
+#if defined(USE_ESP32) && defined(USE_DELTA_BDI_CLIENT) && defined(USE_DELTA_BDI_WRITES)
 
 #include "esphome/core/helpers.h"
 
@@ -15,14 +15,21 @@
 #ifdef USE_SWITCH
 #include "esphome/components/switch/switch.h"
 #endif
+#ifdef USE_BUTTON
+#include "esphome/components/button/button.h"
+#endif
 #ifdef USE_DATETIME_TIME
 #include "esphome/components/datetime/time_entity.h"
+#endif
+#ifdef USE_TEXT
+#include "esphome/components/text/text.h"
 #endif
 
 namespace esphome::delta_bdi {
 
 class DeltaBdi;
 
+#ifdef USE_DELTA_BDI_CAUTION
 #ifdef USE_NUMBER
 class DeltaBdiNumber : public number::Number, public Parented<DeltaBdi> {
  public:
@@ -60,7 +67,41 @@ class DeltaBdiAcknowledgeSwitch : public switch_::Switch, public Parented<DeltaB
  protected:
   void write_state(bool state) override;
 };
+
+class DeltaBdiSleepSwitch : public switch_::Switch, public Parented<DeltaBdi> {
+ protected:
+  void write_state(bool state) override;
+};
+
+class DeltaBdiSolarOnlySwitch : public switch_::Switch, public Parented<DeltaBdi> {
+ protected:
+  void write_state(bool state) override;
+};
 #endif
+
+#ifdef USE_BUTTON
+class DeltaBdiDarkStartShutdownButton : public button::Button, public Parented<DeltaBdi> {
+ protected:
+  void press_action() override;
+};
+#endif
+#endif  // USE_DELTA_BDI_CAUTION
+
+#ifdef USE_DELTA_BDI_DANGER
+#ifdef USE_SELECT
+class DeltaBdiDangerSelect : public select::Select, public Parented<DeltaBdi> {
+ protected:
+  void control(size_t index) override;
+};
+#endif
+
+#ifdef USE_TEXT
+class DeltaBdiDangerText : public text::Text, public Parented<DeltaBdi> {
+ protected:
+  void control(const std::string &value) override;
+};
+#endif
+#endif  // USE_DELTA_BDI_DANGER
 
 }  // namespace esphome::delta_bdi
 

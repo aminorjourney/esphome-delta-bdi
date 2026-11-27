@@ -5,6 +5,7 @@
 #include <cinttypes>
 #include <cmath>
 #include <cstdio>
+#include <cstdarg>
 #include <cstring>
 
 #include "esphome/core/hal.h"
@@ -29,8 +30,8 @@ static constexpr uint32_t FRESH_FOR_MS = 30000;
 static constexpr uint32_t FRESHNESS_INTERVAL_MS = 5000;
 static constexpr uint32_t KEEPALIVE_INTERVAL_MS = 1000;
 static constexpr uint32_t IDENTITY_INTERVAL_MS = 600000;
-#ifdef USE_DELTA_BDI_CAUTION
-static constexpr uint32_t ACKNOWLEDGE_CHECK_MS = 1000;
+#ifdef USE_DELTA_BDI_WRITES
+static constexpr uint32_t WRITE_CHECK_MS = 1000;
 static constexpr uint32_t WRITE_TIMEOUT_MS = 3000;
 #endif
 
@@ -58,8 +59,8 @@ void DeltaBdi::setup() {
     this->identity_pending_ = true;
     this->bms_seen_ = 0;
   });
-#ifdef USE_DELTA_BDI_CAUTION
-  this->set_interval("acknowledge", ACKNOWLEDGE_CHECK_MS, [this]() { this->check_acknowledge_(); });
+#ifdef USE_DELTA_BDI_WRITES
+  this->set_interval("write_checks", WRITE_CHECK_MS, [this]() { this->check_writes_(); });
 #endif
 }
 
@@ -68,6 +69,9 @@ void DeltaBdi::dump_config() {
   LOG_UPDATE_INTERVAL(this);
 #ifdef USE_DELTA_BDI_CAUTION
   ESP_LOGCONFIG(TAG, "  Caution controls: compiled in");
+#endif
+#ifdef USE_DELTA_BDI_DANGER
+  ESP_LOGCONFIG(TAG, "  Danger controls: compiled in (%u actions)", unsigned(DANGER_ACTIONS_COUNT));
 #endif
 #ifdef USE_SENSOR
   LOG_SENSOR("  ", "Grid power", this->grid_power_sensor_);
@@ -160,7 +164,7 @@ void DeltaBdi::update() {
   uint32_t t = ++this->tick_;
   if (t % FRAMED_PERIOD == FRAMED_SLOT)
     this->framed_due_ = true;
-#ifdef USE_DELTA_BDI_CAUTION
+#ifdef USE_DELTA_BDI_WRITES
   if (this->send_write_step_())
     return;
 #endif
@@ -199,20 +203,38 @@ bool DeltaBdi::send_identity_read_() {
 
 // With no battery reported, battery registers aren't polled, which leaves the other registers more time. The
 // identity check on each connect and every 10 minutes turns polling back on if a battery appears.
+size_t DeltaBdi::poll_count_() const {
+  size_t n = POLL_READS_COUNT;
+#ifdef USE_DELTA_BDI_CAUTION
+  n += CONTROL_READS_COUNT;
+#endif
+#ifdef USE_DELTA_BDI_DANGER
+  n += DANGER_READS_COUNT;
+#endif
+  return n;
+}
+
+const ReadSpec &DeltaBdi::poll_spec_(size_t index) const {
+  if (index < POLL_READS_COUNT)
+    return POLL_READS[index];
+  index -= POLL_READS_COUNT;
+#ifdef USE_DELTA_BDI_CAUTION
+  if (index < CONTROL_READS_COUNT)
+    return CONTROL_READS[index];
+  index -= CONTROL_READS_COUNT;
+#endif
+#ifdef USE_DELTA_BDI_DANGER
+  if (index < DANGER_READS_COUNT)
+    return DANGER_READS[index];
+#endif
+  return POLL_READS[0];
+}
+
 bool DeltaBdi::send_poll_read_() {
-#ifdef USE_DELTA_BDI_CAUTION
-  const size_t total = POLL_READS_COUNT + CONTROL_READS_COUNT;
-#else
-  const size_t total = POLL_READS_COUNT;
-#endif
+  const size_t total = this->poll_count_();
   for (size_t n = 0; n < total; n++) {
-    size_t i = this->next_read_;
+    const ReadSpec &r = this->poll_spec_(this->next_read_);
     this->next_read_ = (this->next_read_ + 1) % total;
-#ifdef USE_DELTA_BDI_CAUTION
-    const ReadSpec &r = i < POLL_READS_COUNT ? POLL_READS[i] : CONTROL_READS[i - POLL_READS_COUNT];
-#else
-    const ReadSpec &r = POLL_READS[i];
-#endif
     if (this->battery_ == Battery::ABSENT && is_battery_register(r.addr))
       continue;
     return this->send_(read_frame(r.addr));
@@ -244,10 +266,17 @@ void DeltaBdi::reset_link_() {
   this->cancel_timeout("open_done");
   this->link_up_ = false;
   this->stale_ = true;
-#ifdef USE_DELTA_BDI_CAUTION
-  if (this->write_state_ != WriteState::IDLE) {
+#ifdef USE_DELTA_BDI_WRITES
+  if (this->write_state_ != WriteState::IDLE && this->write_addr_ == REG_DS_SHUTDOWN) {
+    this->cancel_timeout("write");
+    ESP_LOGI(TAG, "Link dropped after the Dark Start Battery shutdown, as expected");
+    this->write_state_ = WriteState::IDLE;
+    this->publish_dark_start_down_();
+  } else if (this->write_state_ != WriteState::IDLE) {
     this->cancel_timeout("write");
     ESP_LOGW(TAG, "Link dropped during a write to register %u; check its value after reconnecting", this->write_addr_);
+    this->publish_status_("Link dropped during %s; check its value after reconnecting",
+                          control_name(this->write_addr_));
     this->write_state_ = WriteState::IDLE;
   }
 #endif
@@ -328,7 +357,7 @@ void DeltaBdi::gattc_event_handler(esp_gattc_cb_event_t event, esp_gatt_if_t gat
 }
 
 void DeltaBdi::handle_reply_(const Reply &reply) {
-#ifdef USE_DELTA_BDI_CAUTION
+#ifdef USE_DELTA_BDI_WRITES
   this->handle_write_reply_(reply);
 #endif
   if (reply.kind == ReplyKind::READ || reply.kind == ReplyKind::FRAMED) {
@@ -619,7 +648,22 @@ void DeltaBdi::handle_read_(uint16_t addr, uint32_t value) {
     case REG_MAX_DISCHARGE_RATE:
     case REG_SELF_CONSUMPTION_START:
     case REG_SELF_CONSUMPTION_END:
+    case REG_EMS_ENABLE:
+    case REG_SYSTEM_SLEEP:
+    case REG_SLEEP_SAVED:
+    case REG_SOLAR_ONLY:
+    case REG_DS_CHARGE_STATE:
       this->publish_control_(addr, value);
+      break;
+#endif
+#ifdef USE_DELTA_BDI_DANGER
+    case REG_ZERO_EXPORT:
+      for (size_t i = 0; i < DANGER_READS_COUNT; i++) {
+        if (DANGER_READS[i].addr == addr) {
+          this->danger_values_[i] = value;
+          this->danger_seen_ |= 1u << i;
+        }
+      }
       break;
 #endif
     case REG_WHB_STATUS:
@@ -816,73 +860,27 @@ void DeltaBdi::request_write(uint16_t addr, int32_t value) {
   gate.limits_known = this->limits_seen_ == 0x03;
   gate.backup_reserve = this->backup_reserve_;
   gate.protection_limit = this->protection_limit_;
+  uint32_t ems = 0;
+  gate.ems_known = this->control_value_(REG_EMS_ENABLE, &ems);
+  gate.ems_enabled = ems == 1;
+  gate.grid_tied_only = this->identity_.grid_tie == GridTie::GRID_TIED_ONLY;
+  gate.ds_known = this->control_value_(REG_DS_CHARGE_STATE, &gate.ds_charge_state);
   Refusal refusal = check_write(gate, addr, value);
   if (refusal != Refusal::NONE) {
     ESP_LOGW(TAG, "Write refused: register %u = %" PRId32 ": %s", addr, value, refusal_reason(refusal));
+    this->publish_status_("Refused: %s: %s", control_name(addr), refusal_reason(refusal));
     this->republish_control(addr);
     return;
   }
   this->acknowledge_.consume(now);
   this->publish_acknowledge_(false);
-  this->write_addr_ = addr;
-  this->write_value_ = value;
-  this->write_state_ = WriteState::QUEUED;
+  if (addr == REG_DS_SHUTDOWN) {
+    ESP_LOGW(TAG, "Shutting down the Dark Start Battery: the inverter will power down and the link will drop");
+    this->dark_start_reported_ = false;
+  }
   ESP_LOGI(TAG, "Writing register %u = %" PRId32, addr, value);
-}
-
-// A write and its read-back go one request at a time. Polling pauses while either waits for its reply.
-bool DeltaBdi::send_write_step_() {
-  switch (this->write_state_) {
-    case WriteState::QUEUED:
-      this->write_state_ = WriteState::AWAIT_ACK;
-      this->set_timeout("write", WRITE_TIMEOUT_MS, [this]() {
-        ESP_LOGW(TAG, "No reply to the write of register %u; reading it back", this->write_addr_);
-        this->write_state_ = WriteState::READBACK;
-      });
-      if (!this->send_(write_frame(this->write_addr_, this->write_value_))) {
-        this->cancel_timeout("write");
-        ESP_LOGW(TAG, "Write of register %u was not sent", this->write_addr_);
-        this->write_state_ = WriteState::IDLE;
-      }
-      return true;
-    case WriteState::READBACK:
-      this->write_state_ = WriteState::AWAIT_READBACK;
-      this->set_timeout("write", WRITE_TIMEOUT_MS, [this]() {
-        ESP_LOGW(TAG, "No read-back of register %u; check its value", this->write_addr_);
-        this->write_state_ = WriteState::IDLE;
-      });
-      this->send_(read_frame(this->write_addr_));
-      return true;
-    case WriteState::AWAIT_ACK:
-    case WriteState::AWAIT_READBACK:
-      return true;
-    default:
-      return false;
-  }
-}
-
-void DeltaBdi::handle_write_reply_(const Reply &reply) {
-  if (this->write_state_ == WriteState::AWAIT_ACK) {
-    if (reply.kind == ReplyKind::WRITE_ACK && reply.addr == this->write_addr_) {
-      this->cancel_timeout("write");
-      this->write_state_ = WriteState::READBACK;
-    } else if (reply.kind == ReplyKind::EXCEPTION) {
-      this->cancel_timeout("write");
-      ESP_LOGE(TAG, "Inverter refused the write of register %u: exception %" PRIu32, this->write_addr_, reply.value);
-      this->write_state_ = WriteState::READBACK;
-    }
-  } else if (this->write_state_ == WriteState::AWAIT_READBACK && reply.kind == ReplyKind::READ &&
-             reply.addr == this->write_addr_) {
-    this->cancel_timeout("write");
-    this->write_state_ = WriteState::IDLE;
-    auto want = static_cast<uint32_t>(this->write_value_);
-    uint32_t got = reply.addr == REG_OPERATING_MODE ? reply.value : reply.value & 0xFFFF;
-    if (got == want) {
-      ESP_LOGI(TAG, "Write confirmed: register %u = %" PRIu32, reply.addr, got);
-    } else {
-      ESP_LOGE(TAG, "Write not confirmed: register %u reads %" PRIu32 ", expected %" PRIu32, reply.addr, got, want);
-    }
-  }
+  this->publish_status_("Writing: %s = %" PRId32, control_name(addr), value);
+  this->queue_write_(write_frame(addr, value), addr, value, false);
 }
 
 void DeltaBdi::publish_control_(uint16_t addr, uint32_t value) {
@@ -917,6 +915,46 @@ void DeltaBdi::publish_control_(uint16_t addr, uint32_t value) {
       this->times_[i]->publish_time((value >> 8) & 0xFF, value & 0xFF);
   }
 #endif
+  if (addr == REG_EMS_ENABLE || addr == REG_SYSTEM_SLEEP || addr == REG_SLEEP_SAVED || addr == REG_SOLAR_ONLY)
+    this->publish_switches_();
+}
+
+bool DeltaBdi::control_value_(uint16_t addr, uint32_t *value) const {
+  int index = control_index(addr);
+  if (index < 0 || !(this->control_seen_ & (1u << index)))
+    return false;
+  *value = this->control_values_[index];
+  return true;
+}
+
+void DeltaBdi::publish_switches_() {
+#ifdef USE_SWITCH
+  uint32_t ems = 0;
+  uint32_t v = 0;
+  if (this->sleep_mode_switch_ != nullptr && this->control_value_(REG_EMS_ENABLE, &ems)) {
+    if (ems == 1 && this->control_value_(REG_SYSTEM_SLEEP, &v)) {
+      this->sleep_mode_switch_->publish_state(v == 1);
+    } else if (ems != 1 && this->control_value_(REG_SLEEP_SAVED, &v)) {
+      this->sleep_mode_switch_->publish_state(v == 0);
+    }
+  }
+  if (this->solar_only_switch_ != nullptr && this->control_value_(REG_SOLAR_ONLY, &v))
+    this->solar_only_switch_->publish_state(v == 1);
+#endif
+}
+
+void DeltaBdi::request_sleep(bool asleep) {
+  uint32_t ems = 0;
+  if (!this->control_value_(REG_EMS_ENABLE, &ems)) {
+    ESP_LOGW(TAG, "Write refused: sleep mode: %s", refusal_reason(Refusal::EMS_UNKNOWN));
+    this->publish_status_("Refused: sleep mode: %s", refusal_reason(Refusal::EMS_UNKNOWN));
+    this->publish_switches_();
+    return;
+  }
+  uint16_t addr = 0;
+  int32_t value = 0;
+  sleep_register(ems == 1, asleep, &addr, &value);
+  this->request_write(addr, value);
 }
 
 void DeltaBdi::republish_control(uint16_t addr) {
@@ -949,6 +987,250 @@ void DeltaBdi::publish_acknowledge_(bool on) {
   if (this->acknowledge_risk_switch_ != nullptr)
     this->acknowledge_risk_switch_->publish_state(on);
 #endif
+}
+#endif
+
+#ifdef USE_DELTA_BDI_WRITES
+void DeltaBdi::queue_write_(const Frame &frame, uint16_t addr, int32_t value, bool danger) {
+  this->write_frame_buf_ = frame;
+  this->write_addr_ = addr;
+  this->write_value_ = value;
+  this->write_is_danger_ = danger;
+  this->write_state_ = WriteState::QUEUED;
+}
+
+// Danger actions need the grid Connected: never while islanding, starting backup or reconnecting, so nothing changes
+// during an outage.
+bool DeltaBdi::grid_connected_() const {
+  return this->grid_status_known_ &&
+         (this->grid_status_ == GridStatus::CONNECTED || this->grid_status_ == GridStatus::EXPORTING);
+}
+
+void DeltaBdi::publish_status_(const char *format, ...) {
+#ifdef USE_TEXT_SENSOR
+  if (this->control_status_text_sensor_ == nullptr)
+    return;
+  char buf[128];
+  va_list args;
+  va_start(args, format);
+  std::vsnprintf(buf, sizeof(buf), format, args);
+  va_end(args);
+  this->control_status_text_sensor_->publish_state(buf);
+#endif
+}
+
+// Dark Start Battery shutdown can't be read back (the app never reads 40412), and the inverter is expected to drop
+// the link as it powers down. The log says so instead of reporting a failure.
+void DeltaBdi::publish_dark_start_down_() {
+  if (this->dark_start_reported_)
+    return;
+  this->dark_start_reported_ = true;
+#ifdef USE_TIME
+  if (this->clock_ != nullptr) {
+    ESPTime now = this->clock_->now();
+    if (now.is_valid()) {
+      char when[24];
+      now.strftime(when, sizeof(when), "%Y-%m-%d %H:%M");
+      ESP_LOGW(TAG, "Dark Start Battery shut down at %s", when);
+      this->publish_status_("Dark Start Battery shut down at %s. To reboot, re-apply mains power.", when);
+#if defined(USE_SENSOR) && defined(USE_DELTA_BDI_CAUTION)
+      PUBLISH_STATE(this->dark_start_shutdown_sensor_, static_cast<float>(now.timestamp));
+#endif
+      return;
+    }
+  }
+#endif
+  ESP_LOGW(TAG, "Dark Start Battery shut down (no time source configured)");
+  this->publish_status_("Dark Start Battery shut down. To reboot, re-apply mains power.");
+}
+
+void DeltaBdi::check_writes_() {
+#ifdef USE_DELTA_BDI_CAUTION
+  this->check_acknowledge_();
+#endif
+#ifdef USE_DELTA_BDI_DANGER
+  if (this->challenge_.pending() && !this->challenge_.active(millis())) {
+    ESP_LOGW(TAG, "Danger confirmation expired; action cancelled");
+    this->challenge_.clear();
+    this->end_danger_("Expired: choose the action again");
+  }
+#endif
+}
+
+// A write and its read-back go one request at a time. Polling pauses while either waits for its reply.
+bool DeltaBdi::send_write_step_() {
+  switch (this->write_state_) {
+    case WriteState::QUEUED:
+      this->write_state_ = WriteState::AWAIT_ACK;
+      this->set_timeout("write", WRITE_TIMEOUT_MS, [this]() {
+        if (this->write_addr_ == REG_DS_SHUTDOWN) {
+          ESP_LOGI(TAG, "No reply to the Dark Start Battery shutdown; expected if the inverter is powering down");
+          this->write_state_ = WriteState::IDLE;
+          this->publish_dark_start_down_();
+          return;
+        }
+        ESP_LOGW(TAG, "No reply to the write of register %u; reading it back", this->write_addr_);
+        this->publish_status_("No reply: %s; reading it back", control_name(this->write_addr_));
+        this->write_state_ = WriteState::READBACK;
+      });
+      if (!this->send_(this->write_frame_buf_)) {
+        this->cancel_timeout("write");
+        ESP_LOGW(TAG, "Write of register %u was not sent", this->write_addr_);
+        this->write_state_ = WriteState::IDLE;
+      }
+      return true;
+    case WriteState::READBACK:
+      this->write_state_ = WriteState::AWAIT_READBACK;
+      this->set_timeout("write", WRITE_TIMEOUT_MS, [this]() {
+        ESP_LOGW(TAG, "No read-back of register %u; check its value", this->write_addr_);
+        this->publish_status_("No read-back: %s; check its value", control_name(this->write_addr_));
+        this->write_state_ = WriteState::IDLE;
+      });
+      this->send_(read_frame(this->write_addr_));
+      return true;
+    case WriteState::AWAIT_ACK:
+    case WriteState::AWAIT_READBACK:
+      return true;
+    default:
+      return false;
+  }
+}
+
+void DeltaBdi::handle_write_reply_(const Reply &reply) {
+  if (this->write_state_ == WriteState::AWAIT_ACK) {
+    if (reply.kind == ReplyKind::WRITE_ACK && reply.addr == this->write_addr_) {
+      this->cancel_timeout("write");
+      if (this->write_addr_ == REG_DS_SHUTDOWN) {
+        ESP_LOGI(TAG, "Dark Start Battery shutdown accepted; wait about a minute, then check all LEDs are off");
+        this->write_state_ = WriteState::IDLE;
+        this->publish_dark_start_down_();
+        return;
+      }
+      this->write_state_ = WriteState::READBACK;
+    } else if (reply.kind == ReplyKind::EXCEPTION) {
+      this->cancel_timeout("write");
+      ESP_LOGE(TAG, "Inverter refused the write of register %u: exception %" PRIu32, this->write_addr_, reply.value);
+      this->publish_status_("Inverter refused: %s (exception %" PRIu32 ")", control_name(this->write_addr_),
+                            reply.value);
+      this->write_state_ = WriteState::READBACK;
+    }
+  } else if (this->write_state_ == WriteState::AWAIT_READBACK && reply.kind == ReplyKind::READ &&
+             reply.addr == this->write_addr_) {
+    this->cancel_timeout("write");
+    this->write_state_ = WriteState::IDLE;
+    auto want = static_cast<uint32_t>(this->write_value_);
+    uint32_t got = reply.addr == REG_OPERATING_MODE ? reply.value : reply.value & 0xFFFF;
+    if (got == want && this->write_is_danger_) {
+      ESP_LOGW(TAG, "Danger write confirmed: register %u = %" PRIu32, reply.addr, got);
+      this->publish_status_("Confirmed: %s = %" PRIu32, control_name(reply.addr), got);
+    } else if (got == want) {
+      ESP_LOGI(TAG, "Write confirmed: register %u = %" PRIu32, reply.addr, got);
+      this->publish_status_("Confirmed: %s = %" PRIu32, control_name(reply.addr), got);
+    } else {
+      ESP_LOGE(TAG, "Write not confirmed: register %u reads %" PRIu32 ", expected %" PRIu32, reply.addr, got, want);
+      this->publish_status_("Not confirmed: %s reads %" PRIu32 ", expected %" PRIu32, control_name(reply.addr), got,
+                            want);
+    }
+  }
+}
+#endif
+
+#ifdef USE_DELTA_BDI_DANGER
+void DeltaBdi::publish_danger_prompt_(const char *prompt) {
+#ifdef USE_TEXT_SENSOR
+  PUBLISH_STATE(this->danger_prompt_text_sensor_, prompt);
+#endif
+}
+
+void DeltaBdi::end_danger_(const char *prompt) {
+  this->publish_danger_prompt_(prompt);
+#ifdef USE_SELECT
+  if (this->danger_action_select_ != nullptr)
+    this->danger_action_select_->publish_state(size_t(0));
+#endif
+#ifdef USE_TEXT
+  if (this->danger_confirm_text_ != nullptr)
+    this->danger_confirm_text_->publish_state("");
+#endif
+}
+
+// Choose an action, then type the code shown within 60 s. The conditions are checked again at confirmation, then one
+// write is sent and read back.
+void DeltaBdi::danger_select(const char *label) {
+  this->challenge_.clear();
+  const DangerAction *action = find_danger_action(label);
+  if (action == nullptr) {
+    this->end_danger_("");
+    return;
+  }
+  DangerGate gate;
+  gate.verified = this->writes_allowed();
+  gate.fresh = this->is_fresh();
+  gate.grid_connected = this->grid_connected_();
+  gate.busy = this->write_state_ != WriteState::IDLE;
+  Refusal refusal = check_danger(gate);
+  char prompt[DANGER_PROMPT_LEN + 8];
+  if (refusal != Refusal::NONE) {
+    ESP_LOGW(TAG, "Danger action '%s' refused: %s", label, refusal_reason(refusal));
+    this->publish_status_("Refused: %s: %s", label, refusal_reason(refusal));
+    std::snprintf(prompt, sizeof(prompt), "Refused: %s", refusal_reason(refusal));
+    this->end_danger_(prompt);
+    return;
+  }
+  this->challenge_.issue(action, uint16_t(1000 + random_uint32() % 9000), millis());
+  char want[DANGER_PROMPT_LEN];
+  this->challenge_.expected(want, sizeof(want));
+  std::snprintf(prompt, sizeof(prompt), "Type: %s", want);
+  this->publish_danger_prompt_(prompt);
+#ifdef USE_SELECT
+  if (this->danger_action_select_ != nullptr)
+    this->danger_action_select_->publish_state(label);
+#endif
+  ESP_LOGW(TAG, "Danger action '%s' armed: type the code shown within 60 s", label);
+}
+
+void DeltaBdi::danger_confirm(const std::string &typed) {
+  const DangerAction *action = nullptr;
+  ChallengeResult result = this->challenge_.confirm(typed.c_str(), millis(), &action);
+  switch (result) {
+    case ChallengeResult::NO_CHALLENGE:
+      ESP_LOGW(TAG, "Danger confirmation ignored: no action armed");
+      this->end_danger_("");
+      return;
+    case ChallengeResult::EXPIRED:
+      ESP_LOGW(TAG, "Danger confirmation too late; action cancelled");
+      this->end_danger_("Expired: choose the action again");
+      return;
+    case ChallengeResult::MISMATCH:
+      ESP_LOGW(TAG, "Danger confirmation did not match; action cancelled");
+      this->end_danger_("Did not match: choose the action again");
+      return;
+    default:
+      break;
+  }
+  DangerGate gate;
+  gate.verified = this->writes_allowed();
+  gate.fresh = this->is_fresh();
+  gate.grid_connected = this->grid_connected_();
+  gate.busy = this->write_state_ != WriteState::IDLE;
+  Refusal refusal = check_danger(gate);
+  if (refusal != Refusal::NONE) {
+    ESP_LOGW(TAG, "Danger action '%s' refused at confirmation: %s", action->label, refusal_reason(refusal));
+    this->publish_status_("Refused: %s: %s", action->label, refusal_reason(refusal));
+    char prompt[DANGER_PROMPT_LEN + 8];
+    std::snprintf(prompt, sizeof(prompt), "Refused: %s", refusal_reason(refusal));
+    this->end_danger_(prompt);
+    return;
+  }
+  char before[12] = "unknown";
+  for (size_t i = 0; i < DANGER_READS_COUNT; i++) {
+    if (DANGER_READS[i].addr == action->addr && (this->danger_seen_ & (1u << i)))
+      std::snprintf(before, sizeof(before), "%" PRIu32, this->danger_values_[i]);
+  }
+  ESP_LOGW(TAG, "Danger write '%s': register %u from %s to %u", action->label, action->addr, before, action->value);
+  this->publish_status_("Writing: %s", action->label);
+  this->queue_write_(danger_frame(*action), action->addr, action->value, true);
+  this->end_danger_("Sent: see the log for the read-back");
 }
 #endif
 

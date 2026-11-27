@@ -8,12 +8,20 @@ esp32:
 
 logger:
 
+wifi:
+  ssid: test-network
+  password: test-password
+
 external_components:
   - source:
       type: local
       path: ../../../components
 
 esp32_ble_tracker:
+
+time:
+  - platform: sntp
+    id: sntp_time
 
 ble_client:
   - mac_address: "00:11:22:33:44:55"
@@ -22,6 +30,10 @@ ble_client:
 delta_bdi:
   ble_client_id: inverter
   caution_controls: true
+  time_id: sntp_time
+  danger_controls:
+    actions: [zero_export]
+    i_understand: "This can disable my inverter or break my grid connection"
 
 sensor:
   - platform: delta_bdi
@@ -41,6 +53,8 @@ sensor:
       name: Truck DC current
     busbar_rating:
       name: Busbar rating
+    dark_start_shutdown:
+      name: Dark Start shutdown
     battery_charge_power:
       name: Battery charge power
     battery_discharge_power:
@@ -145,6 +159,10 @@ text_sensor:
       name: Fingerprint
     discovered:
       name: Discovered
+    danger_prompt:
+      name: Danger prompt
+    control_status:
+      name: Control status
 
 number:
   - platform: delta_bdi
@@ -163,6 +181,8 @@ select:
   - platform: delta_bdi
     operating_mode:
       name: Operating mode
+    danger_action:
+      name: Danger action
 
 datetime:
   - platform: delta_bdi
@@ -175,3 +195,17 @@ switch:
   - platform: delta_bdi
     acknowledge_risk:
       name: Acknowledge risk
+    sleep_mode:
+      name: Sleep mode
+    solar_only:
+      name: Solar only
+
+text:
+  - platform: delta_bdi
+    danger_confirm:
+      name: Danger confirm
+
+button:
+  - platform: delta_bdi
+    dark_start_shutdown:
+      name: Shut down Dark Start Battery

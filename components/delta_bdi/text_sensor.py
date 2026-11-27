@@ -4,7 +4,15 @@ import esphome.config_validation as cv
 from esphome.const import ENTITY_CATEGORY_DIAGNOSTIC
 from esphome.types import ConfigType
 
-from . import CONF_DELTA_BDI_ID, DELTA_BDI_COMPONENT_SCHEMA, final_validate_platform
+from . import (
+    CONF_CAUTION_CONTROLS,
+    CONF_DANGER_CONTROLS,
+    CONF_DELTA_BDI_ID,
+    DELTA_BDI_COMPONENT_SCHEMA,
+    _hub_config_for,
+    final_validate_platform,
+    final_validate_tiers,
+)
 
 DEPENDENCIES = ["delta_bdi"]
 
@@ -58,6 +66,14 @@ TEXT_SENSORS = {
         icon="mdi:fingerprint",
         entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
     ),
+    "control_status": text_sensor.text_sensor_schema(
+        icon="mdi:message-alert-outline",
+        entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
+    ),
+    "danger_prompt": text_sensor.text_sensor_schema(
+        icon="mdi:alert-octagon",
+        entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
+    ),
     "discovered": text_sensor.text_sensor_schema(
         icon="mdi:bluetooth-audio",
         entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
@@ -69,7 +85,23 @@ CONFIG_SCHEMA = DELTA_BDI_COMPONENT_SCHEMA.extend(
 )
 
 
-FINAL_VALIDATE_SCHEMA = final_validate_platform(("discovered",))
+_check_platform = final_validate_platform(("discovered",))
+_check_tiers = final_validate_tiers({"danger_prompt": CONF_DANGER_CONTROLS})
+
+
+def _check_control_status(config: ConfigType) -> ConfigType:
+    if "control_status" in config:
+        hub = _hub_config_for(config)
+        if not hub.get(CONF_CAUTION_CONTROLS) and CONF_DANGER_CONTROLS not in hub:
+            raise cv.Invalid(
+                f"control_status needs {CONF_CAUTION_CONTROLS} or {CONF_DANGER_CONTROLS}"
+                " on the delta_bdi hub"
+            )
+    return config
+
+
+def FINAL_VALIDATE_SCHEMA(config: ConfigType) -> ConfigType:
+    return _check_control_status(_check_tiers(_check_platform(config)))
 
 
 async def to_code(config: ConfigType) -> None:

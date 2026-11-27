@@ -19,6 +19,9 @@
 #ifdef USE_TEXT_SENSOR
 #include "esphome/components/text_sensor/text_sensor.h"
 #endif
+#ifdef USE_TIME
+#include "esphome/components/time/real_time_clock.h"
+#endif
 
 #include "controls.h"
 #include "listener.h"
@@ -50,6 +53,9 @@ class DeltaBdi : public ble_client::BLEClientNode, public DeltaBdiListener, publ
   SUB_SENSOR(op_state_code)
   SUB_SENSOR(grid_presence_code)
   SUB_SENSOR(busbar_rating)
+#ifdef USE_DELTA_BDI_CAUTION
+  SUB_SENSOR(dark_start_shutdown)
+#endif
 #endif
 #ifdef USE_BINARY_SENSOR
   SUB_BINARY_SENSOR(link_connected)
@@ -92,6 +98,12 @@ class DeltaBdi : public ble_client::BLEClientNode, public DeltaBdiListener, publ
   SUB_TEXT_SENSOR(whb_version)
   SUB_TEXT_SENSOR(installation_type)
   SUB_TEXT_SENSOR(fingerprint)
+#ifdef USE_DELTA_BDI_DANGER
+  SUB_TEXT_SENSOR(danger_prompt)
+#endif
+#ifdef USE_DELTA_BDI_WRITES
+  SUB_TEXT_SENSOR(control_status)
+#endif
 #endif
 
  public:
@@ -105,9 +117,13 @@ class DeltaBdi : public ble_client::BLEClientNode, public DeltaBdiListener, publ
   bool is_link_up() const { return this->link_up_; }
   bool is_fresh() const;
   bool writes_allowed() const { return this->fingerprint_known_; }
+#ifdef USE_TIME
+  void set_clock(time::RealTimeClock *clock) { this->clock_ = clock; }
+#endif
 
 #ifdef USE_DELTA_BDI_CAUTION
   void request_write(uint16_t addr, int32_t value);
+  void request_sleep(bool asleep);
   void set_acknowledge(bool on);
   void republish_control(uint16_t addr);
 #ifdef USE_NUMBER
@@ -127,6 +143,19 @@ class DeltaBdi : public ble_client::BLEClientNode, public DeltaBdiListener, publ
 #endif
 #ifdef USE_SWITCH
   void set_acknowledge_risk_switch(DeltaBdiAcknowledgeSwitch *sw) { this->acknowledge_risk_switch_ = sw; }
+  void set_sleep_mode_switch(DeltaBdiSleepSwitch *sw) { this->sleep_mode_switch_ = sw; }
+  void set_solar_only_switch(DeltaBdiSolarOnlySwitch *sw) { this->solar_only_switch_ = sw; }
+#endif
+#endif
+
+#ifdef USE_DELTA_BDI_DANGER
+  void danger_select(const char *label);
+  void danger_confirm(const std::string &typed);
+#ifdef USE_SELECT
+  void set_danger_action_select(DeltaBdiDangerSelect *select) { this->danger_action_select_ = select; }
+#endif
+#ifdef USE_TEXT
+  void set_danger_confirm_text(DeltaBdiDangerText *text) { this->danger_confirm_text_ = text; }
 #endif
 #endif
 
@@ -153,12 +182,27 @@ class DeltaBdi : public ble_client::BLEClientNode, public DeltaBdiListener, publ
   void update_grid_status_();
   void observe_unidentified_(size_t index, uint16_t addr, uint32_t value);
   bool send_identity_read_();
-#ifdef USE_DELTA_BDI_CAUTION
+  size_t poll_count_() const;
+  const ReadSpec &poll_spec_(size_t index) const;
+#ifdef USE_DELTA_BDI_WRITES
   bool send_write_step_();
   void handle_write_reply_(const Reply &reply);
+  void queue_write_(const Frame &frame, uint16_t addr, int32_t value, bool danger);
+  void check_writes_();
+  bool grid_connected_() const;
+  void publish_status_(const char *format, ...) __attribute__((format(printf, 2, 3)));
+  void publish_dark_start_down_();
+#endif
+#ifdef USE_DELTA_BDI_CAUTION
   void publish_control_(uint16_t addr, uint32_t value);
   void check_acknowledge_();
   void publish_acknowledge_(bool on);
+  bool control_value_(uint16_t addr, uint32_t *value) const;
+  void publish_switches_();
+#endif
+#ifdef USE_DELTA_BDI_DANGER
+  void end_danger_(const char *prompt);
+  void publish_danger_prompt_(const char *prompt);
 #endif
   bool send_poll_read_();
   void handle_identity_framed_(const Reply &reply);
@@ -201,17 +245,36 @@ class DeltaBdi : public ble_client::BLEClientNode, public DeltaBdiListener, publ
   uint8_t bms_present_{0};
   char fingerprint_[FINGERPRINT_LEN]{};
   bool fingerprint_known_{false};
-#ifdef USE_DELTA_BDI_CAUTION
+#ifdef USE_DELTA_BDI_WRITES
   enum class WriteState : uint8_t { IDLE, QUEUED, AWAIT_ACK, READBACK, AWAIT_READBACK };
   WriteState write_state_{WriteState::IDLE};
+  Frame write_frame_buf_;
   uint16_t write_addr_{0};
   int32_t write_value_{0};
+  bool write_is_danger_{false};
+  bool dark_start_reported_{false};
+#ifdef USE_TIME
+  time::RealTimeClock *clock_{nullptr};
+#endif
+#endif
+#ifdef USE_DELTA_BDI_DANGER
+  DangerChallenge challenge_;
+  uint32_t danger_values_[4]{};
+  uint8_t danger_seen_{0};
+#ifdef USE_SELECT
+  DeltaBdiDangerSelect *danger_action_select_{nullptr};
+#endif
+#ifdef USE_TEXT
+  DeltaBdiDangerText *danger_confirm_text_{nullptr};
+#endif
+#endif
+#ifdef USE_DELTA_BDI_CAUTION
   Acknowledge acknowledge_;
   bool acknowledge_on_{false};
   int32_t backup_reserve_{0};
   int32_t protection_limit_{0};
   uint8_t limits_seen_{0};
-  uint32_t control_values_[8]{};
+  uint32_t control_values_[16]{};
   uint16_t control_seen_{0};
 #ifdef USE_NUMBER
   static constexpr size_t MAX_CONTROL_NUMBERS = 5;
@@ -228,6 +291,8 @@ class DeltaBdi : public ble_client::BLEClientNode, public DeltaBdiListener, publ
 #endif
 #ifdef USE_SWITCH
   DeltaBdiAcknowledgeSwitch *acknowledge_risk_switch_{nullptr};
+  DeltaBdiSleepSwitch *sleep_mode_switch_{nullptr};
+  DeltaBdiSolarOnlySwitch *solar_only_switch_{nullptr};
 #endif
 #endif
 };

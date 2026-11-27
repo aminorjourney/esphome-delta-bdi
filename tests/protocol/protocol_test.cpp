@@ -74,7 +74,9 @@ static void test_read_frames() {
 static void test_allowlist_refuses() {
   CHECK(read_frame(50033).empty());
   CHECK(read_frame(0).empty());
-  CHECK(read_frame(40478).empty());
+#ifndef USE_DELTA_BDI_DANGER
+  CHECK(read_frame(REG_ZERO_EXPORT).empty());
+#endif
   CHECK(framed_request(0, 10).empty());
   CHECK(framed_request(99, 99).empty());
 }
@@ -343,6 +345,52 @@ static void test_write_gate() {
   CHECK(std::strcmp(refusal_reason(Refusal::NOT_ARMED), "Acknowledge risk is not on") == 0);
 }
 
+static WriteGate open_gate() {
+  WriteGate g;
+  g.verified = g.fresh = g.armed = true;
+  return g;
+}
+
+static void test_sleep_solar_ds() {
+  uint16_t addr = 0;
+  int32_t value = 0;
+  sleep_register(false, true, &addr, &value);
+  CHECK(addr == REG_SLEEP_SAVED && value == 0);
+  sleep_register(false, false, &addr, &value);
+  CHECK(addr == REG_SLEEP_SAVED && value == 1);
+  sleep_register(true, true, &addr, &value);
+  CHECK(addr == REG_SYSTEM_SLEEP && value == 1);
+
+  WriteGate g = open_gate();
+  CHECK(check_write(g, REG_SLEEP_SAVED, 0) == Refusal::EMS_UNKNOWN);
+  g.ems_known = true;
+  CHECK(check_write(g, REG_SYSTEM_SLEEP, 1) == Refusal::WRONG_SLEEP_REGISTER);
+  CHECK(check_write(g, REG_SLEEP_SAVED, 0) == Refusal::NONE);
+  CHECK(check_write(g, REG_SLEEP_SAVED, 1) == Refusal::NONE);
+  CHECK(check_write(g, REG_SLEEP_SAVED, 2) == Refusal::OUT_OF_RANGE);
+  CHECK(check_write(g, REG_SOLAR_ONLY, 1) == Refusal::NEEDS_EMS_ENABLED);
+  g.ems_enabled = true;
+  CHECK(check_write(g, REG_SLEEP_SAVED, 0) == Refusal::WRONG_SLEEP_REGISTER);
+  CHECK(check_write(g, REG_SYSTEM_SLEEP, 1) == Refusal::NONE);
+  CHECK(check_write(g, REG_SOLAR_ONLY, 1) == Refusal::NONE);
+  CHECK(check_write(g, REG_SOLAR_ONLY, 0) == Refusal::NEEDS_GRID_TIED_ONLY);
+  g.grid_tied_only = true;
+  CHECK(check_write(g, REG_SOLAR_ONLY, 0) == Refusal::NONE);
+
+  WriteGate d = open_gate();
+  CHECK(check_write(d, REG_DS_SHUTDOWN, 1) == Refusal::DS_STATE_UNKNOWN);
+  d.ds_known = true;
+  d.ds_charge_state = 1;
+  CHECK(check_write(d, REG_DS_SHUTDOWN, 1) == Refusal::DS_NOT_ISOLATED);
+  d.ds_charge_state = 0;
+  CHECK(check_write(d, REG_DS_SHUTDOWN, 1) == Refusal::NONE);
+  CHECK(check_write(d, REG_DS_SHUTDOWN, 0) == Refusal::OUT_OF_RANGE);
+  Frame f = write_frame(REG_DS_SHUTDOWN, 1);
+  CHECK(f.len == 8 && f.data[2] == 0x9D && f.data[3] == 0xDC && f.data[5] == 0x01);
+  CHECK(read_frame(REG_DS_SHUTDOWN).empty());
+  CHECK(find_read(REG_DS_CHARGE_STATE) != nullptr && find_read(REG_EMS_ENABLE) != nullptr);
+}
+
 static void test_acknowledge() {
   Acknowledge a;
   CHECK(!a.armed(0));
@@ -362,12 +410,74 @@ static void test_acknowledge() {
 }
 #endif
 
+#ifdef USE_DELTA_BDI_DANGER
+static void test_danger_actions() {
+  const DangerAction *on = find_danger_action("Enable zero export");
+  const DangerAction *off = find_danger_action("Disable zero export");
+  CHECK(on != nullptr && off != nullptr && on->addr == REG_ZERO_EXPORT && on->value == 1 && off->value == 0);
+  CHECK(find_danger_action("None") == nullptr);
+  Frame f = danger_frame(*on);
+  CHECK(f.len == 8 && f.data[0] == 0x01 && f.data[1] == 0x06 && f.data[2] == 0x9E && f.data[3] == 0x1E &&
+        f.data[4] == 0x00 && f.data[5] == 0x01 && crc16_modbus(f.data, 6) == uint16_t(f.data[6] | (f.data[7] << 8)));
+  DangerAction forged{"Enable zero export", "X", REG_UTILITY_CODE, 1};
+  CHECK(danger_frame(forged).empty());
+#ifdef USE_DELTA_BDI_CAUTION
+  CHECK(write_frame(REG_ZERO_EXPORT, 1).empty());
+#endif
+  CHECK(find_read(REG_ZERO_EXPORT) != nullptr && find_read(REG_ZERO_EXPORT)->count == 1);
+}
+
+static void test_danger_gate() {
+  DangerGate g;
+  CHECK(check_danger(g) == Refusal::UNVERIFIED);
+  g.verified = true;
+  CHECK(check_danger(g) == Refusal::STALE);
+  g.fresh = true;
+  CHECK(check_danger(g) == Refusal::GRID_NOT_CONNECTED);
+  g.grid_connected = true;
+  CHECK(check_danger(g) == Refusal::NONE);
+  g.busy = true;
+  CHECK(check_danger(g) == Refusal::BUSY);
+  CHECK(std::strcmp(refusal_reason(Refusal::GRID_NOT_CONNECTED), "grid status is not Connected") == 0);
+}
+
+static void test_danger_challenge() {
+  const DangerAction *on = find_danger_action("Enable zero export");
+  const DangerAction *got = nullptr;
+  DangerChallenge c;
+  CHECK(c.confirm("ZERO EXPORT ON 0482", 0, &got) == ChallengeResult::NO_CHALLENGE && got == nullptr);
+  c.issue(on, 482, 1000);
+  char want[DANGER_PROMPT_LEN];
+  c.expected(want, sizeof(want));
+  CHECK(std::strcmp(want, "ZERO EXPORT ON 0482") == 0);
+  CHECK(c.active(60999) && !c.active(61000));
+  CHECK(c.confirm("  ZERO EXPORT ON 0482 ", 2000, &got) == ChallengeResult::OK && got == on);
+  CHECK(!c.pending());
+  CHECK(c.confirm("ZERO EXPORT ON 0482", 2001, &got) == ChallengeResult::NO_CHALLENGE);
+  c.issue(on, 482, 1000);
+  CHECK(c.confirm("ZERO EXPORT ON 0483", 2000, &got) == ChallengeResult::MISMATCH && got == nullptr);
+  CHECK(c.confirm("ZERO EXPORT ON 0482", 2001, &got) == ChallengeResult::NO_CHALLENGE);
+  c.issue(on, 482, 1000);
+  CHECK(c.confirm("zero export on 0482", 2000, &got) == ChallengeResult::MISMATCH);
+  c.issue(on, 482, 1000);
+  CHECK(c.confirm("ZERO EXPORT ON 0482", 61000, &got) == ChallengeResult::EXPIRED && got == nullptr);
+  c.issue(on, 7, 0xFFFFF000u);
+  CHECK(c.confirm("ZERO EXPORT ON 0007", 0x00000100u, &got) == ChallengeResult::OK);
+}
+#endif
+
 int main() {
+#ifdef USE_DELTA_BDI_DANGER
+  test_danger_actions();
+  test_danger_gate();
+  test_danger_challenge();
+#endif
 #ifdef USE_DELTA_BDI_CAUTION
   test_write_frames();
   test_write_ranges();
   test_write_gate();
   test_acknowledge();
+  test_sleep_solar_ds();
 #endif
   test_identity_allowlist();
   test_identity_decoders();

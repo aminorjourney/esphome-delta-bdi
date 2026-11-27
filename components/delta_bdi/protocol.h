@@ -58,6 +58,13 @@ static constexpr uint16_t REG_MAX_CHARGE_RATE = 46555;
 static constexpr uint16_t REG_MAX_DISCHARGE_RATE = 46556;
 static constexpr uint16_t REG_OPERATING_MODE = 46600;
 static constexpr uint16_t REG_PROTECTION_LIMIT = 46606;
+static constexpr uint16_t REG_ZERO_EXPORT = 40478;
+static constexpr uint16_t REG_EMS_ENABLE = 46132;
+static constexpr uint16_t REG_SYSTEM_SLEEP = 46580;
+static constexpr uint16_t REG_SLEEP_SAVED = 40610;
+static constexpr uint16_t REG_SOLAR_ONLY = 46607;
+static constexpr uint16_t REG_DS_SHUTDOWN = 40412;
+static constexpr uint16_t REG_DS_CHARGE_STATE = 40413;
 
 static constexpr uint16_t REG_HANDSHAKE = 51030;
 
@@ -196,6 +203,29 @@ struct Identity {
 size_t format_fingerprint(const Identity &id, char *out, size_t out_len);
 bool is_known_fingerprint(const char *fingerprint);
 
+#if defined(USE_DELTA_BDI_CAUTION) || defined(USE_DELTA_BDI_DANGER)
+enum class Refusal : uint8_t {
+  NONE,
+  NOT_ON_ALLOWLIST,
+  OUT_OF_RANGE,
+  UNVERIFIED,
+  STALE,
+  NOT_ARMED,
+  BUSY,
+  LIMITS_UNKNOWN,
+  PROTECTION_ABOVE_RESERVE,
+  GRID_NOT_CONNECTED,
+  EMS_UNKNOWN,
+  WRONG_SLEEP_REGISTER,
+  NEEDS_EMS_ENABLED,
+  NEEDS_GRID_TIED_ONLY,
+  DS_STATE_UNKNOWN,
+  DS_NOT_ISOLATED,
+};
+const char *refusal_reason(Refusal refusal);
+const char *control_name(uint16_t addr);
+#endif
+
 #ifdef USE_DELTA_BDI_CAUTION
 extern const ReadSpec CONTROL_READS[];
 extern const size_t CONTROL_READS_COUNT;
@@ -230,19 +260,6 @@ class Acknowledge {
   uint32_t since_{0};
 };
 
-enum class Refusal : uint8_t {
-  NONE,
-  NOT_ON_ALLOWLIST,
-  OUT_OF_RANGE,
-  UNVERIFIED,
-  STALE,
-  NOT_ARMED,
-  BUSY,
-  LIMITS_UNKNOWN,
-  PROTECTION_ABOVE_RESERVE,
-};
-const char *refusal_reason(Refusal refusal);
-
 struct WriteGate {
   bool verified{false};
   bool fresh{false};
@@ -251,12 +268,64 @@ struct WriteGate {
   bool limits_known{false};
   int32_t backup_reserve{0};
   int32_t protection_limit{0};
+  bool ems_known{false};
+  bool ems_enabled{false};
+  bool grid_tied_only{false};
+  bool ds_known{false};
+  uint32_t ds_charge_state{0};
 };
+
+bool sleep_register(bool ems_enabled, bool asleep, uint16_t *addr, int32_t *value);
 
 Refusal check_write_value(uint16_t addr, int32_t value);
 Refusal check_write(const WriteGate &gate, uint16_t addr, int32_t value);
 Frame write_frame(uint16_t addr, int32_t value);
 uint16_t encode_time(uint8_t hour, uint8_t minute);
+#endif
+
+#ifdef USE_DELTA_BDI_DANGER
+extern const ReadSpec DANGER_READS[];
+extern const size_t DANGER_READS_COUNT;
+
+struct DangerAction {
+  const char *label;
+  const char *phrase;
+  uint16_t addr;
+  uint16_t value;
+};
+extern const DangerAction DANGER_ACTIONS[];
+extern const size_t DANGER_ACTIONS_COUNT;
+const DangerAction *find_danger_action(const char *label);
+
+struct DangerGate {
+  bool verified{false};
+  bool fresh{false};
+  bool grid_connected{false};
+  bool busy{false};
+};
+Refusal check_danger(const DangerGate &gate);
+Frame danger_frame(const DangerAction &action);
+
+static constexpr uint32_t DANGER_WINDOW_MS = 60000;
+static constexpr size_t DANGER_PROMPT_LEN = 64;
+
+enum class ChallengeResult : uint8_t { OK, NO_CHALLENGE, EXPIRED, MISMATCH };
+
+class DangerChallenge {
+ public:
+  void issue(const DangerAction *action, uint16_t code, uint32_t now);
+  void clear() { this->action_ = nullptr; }
+  bool active(uint32_t now) const { return this->action_ != nullptr && now - this->since_ < DANGER_WINDOW_MS; }
+  bool pending() const { return this->action_ != nullptr; }
+  const DangerAction *action() const { return this->action_; }
+  size_t expected(char *out, size_t out_len) const;
+  ChallengeResult confirm(const char *typed, uint32_t now, const DangerAction **confirmed);
+
+ protected:
+  const DangerAction *action_{nullptr};
+  uint16_t code_{0};
+  uint32_t since_{0};
+};
 #endif
 
 }  // namespace esphome::delta_bdi

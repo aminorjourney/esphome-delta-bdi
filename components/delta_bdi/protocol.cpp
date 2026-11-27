@@ -45,11 +45,20 @@ const ReadSpec IDENTITY_READS[] = {
 };
 const size_t IDENTITY_READS_COUNT = sizeof(IDENTITY_READS) / sizeof(IDENTITY_READS[0]);
 
+#ifdef USE_DELTA_BDI_DANGER
+const ReadSpec DANGER_READS[] = {
+    {REG_ZERO_EXPORT, 1},
+};
+const size_t DANGER_READS_COUNT = sizeof(DANGER_READS) / sizeof(DANGER_READS[0]);
+#endif
+
 #ifdef USE_DELTA_BDI_CAUTION
 const ReadSpec CONTROL_READS[] = {
     {REG_OPERATING_MODE, 2},         {REG_BACKUP_RESERVE, 1},       {REG_PROTECTION_LIMIT, 1},
     {REG_EXPORT_LIMIT, 1},           {REG_MAX_CHARGE_RATE, 1},      {REG_MAX_DISCHARGE_RATE, 1},
-    {REG_SELF_CONSUMPTION_START, 1}, {REG_SELF_CONSUMPTION_END, 1},
+    {REG_SELF_CONSUMPTION_START, 1}, {REG_SELF_CONSUMPTION_END, 1}, {REG_EMS_ENABLE, 1},
+    {REG_SYSTEM_SLEEP, 1},           {REG_SLEEP_SAVED, 1},          {REG_SOLAR_ONLY, 1},
+    {REG_DS_CHARGE_STATE, 1},
 };
 const size_t CONTROL_READS_COUNT = sizeof(CONTROL_READS) / sizeof(CONTROL_READS[0]);
 #endif
@@ -108,6 +117,12 @@ const ReadSpec *find_read(uint16_t addr) {
   }
 #ifdef USE_DELTA_BDI_CAUTION
   for (const auto &r : CONTROL_READS) {
+    if (r.addr == addr)
+      return &r;
+  }
+#endif
+#ifdef USE_DELTA_BDI_DANGER
+  for (const auto &r : DANGER_READS) {
     if (r.addr == addr)
       return &r;
   }
@@ -533,31 +548,6 @@ bool operating_mode_code(const char *name, uint8_t *code) {
   return false;
 }
 
-const char *refusal_reason(Refusal refusal) {
-  switch (refusal) {
-    case Refusal::NONE:
-      return "allowed";
-    case Refusal::NOT_ON_ALLOWLIST:
-      return "register is not on the write allowlist";
-    case Refusal::OUT_OF_RANGE:
-      return "value is out of range";
-    case Refusal::UNVERIFIED:
-      return "inverter fingerprint is not verified";
-    case Refusal::STALE:
-      return "inverter data is stale";
-    case Refusal::NOT_ARMED:
-      return "Acknowledge risk is not on";
-    case Refusal::BUSY:
-      return "another write is in progress";
-    case Refusal::LIMITS_UNKNOWN:
-      return "backup reserve and protection limit have not been read yet";
-    case Refusal::PROTECTION_ABOVE_RESERVE:
-      return "protection limit would be above backup reserve";
-    default:
-      return "refused";
-  }
-}
-
 uint16_t encode_time(uint8_t hour, uint8_t minute) { return uint16_t(hour) << 8 | minute; }
 
 static bool valid_time(int32_t value) { return value >= 0 && (value >> 8) < 24 && (value & 0xFF) < 60; }
@@ -580,6 +570,12 @@ Refusal check_write_value(uint16_t addr, int32_t value) {
     case REG_SELF_CONSUMPTION_START:
     case REG_SELF_CONSUMPTION_END:
       return valid_time(value) ? Refusal::NONE : Refusal::OUT_OF_RANGE;
+    case REG_SYSTEM_SLEEP:
+    case REG_SLEEP_SAVED:
+    case REG_SOLAR_ONLY:
+      return value == 0 || value == 1 ? Refusal::NONE : Refusal::OUT_OF_RANGE;
+    case REG_DS_SHUTDOWN:
+      return value == 1 ? Refusal::NONE : Refusal::OUT_OF_RANGE;
     default:
       return Refusal::NOT_ON_ALLOWLIST;
   }
@@ -607,7 +603,33 @@ Refusal check_write(const WriteGate &gate, uint16_t addr, int32_t value) {
     if (protection > reserve)
       return Refusal::PROTECTION_ABOVE_RESERVE;
   }
+  if (addr == REG_SYSTEM_SLEEP || addr == REG_SLEEP_SAVED || addr == REG_SOLAR_ONLY) {
+    if (!gate.ems_known)
+      return Refusal::EMS_UNKNOWN;
+    if (addr == REG_SYSTEM_SLEEP && !gate.ems_enabled)
+      return Refusal::WRONG_SLEEP_REGISTER;
+    if (addr == REG_SLEEP_SAVED && gate.ems_enabled)
+      return Refusal::WRONG_SLEEP_REGISTER;
+    if (addr == REG_SOLAR_ONLY && !gate.ems_enabled)
+      return Refusal::NEEDS_EMS_ENABLED;
+  }
+  if (addr == REG_SOLAR_ONLY && value == 0 && !gate.grid_tied_only)
+    return Refusal::NEEDS_GRID_TIED_ONLY;
+  if (addr == REG_DS_SHUTDOWN) {
+    if (!gate.ds_known)
+      return Refusal::DS_STATE_UNKNOWN;
+    if (gate.ds_charge_state != 0)
+      return Refusal::DS_NOT_ISOLATED;
+  }
   return Refusal::NONE;
+}
+
+// Sleep uses the register the app picks: 46580 (1 = asleep) with EMS enabled, or 40610 with EMS disabled, which is
+// inverted (0 = asleep) and kept across restarts.
+bool sleep_register(bool ems_enabled, bool asleep, uint16_t *addr, int32_t *value) {
+  *addr = ems_enabled ? REG_SYSTEM_SLEEP : REG_SLEEP_SAVED;
+  *value = ems_enabled ? (asleep ? 1 : 0) : (asleep ? 0 : 1);
+  return true;
 }
 
 static constexpr uint8_t FN_WRITE_BYTES_PER_REG = 2;
@@ -638,6 +660,165 @@ Frame write_frame(uint16_t addr, int32_t value) {
   }
   push_modbus_crc(f);
   return f;
+}
+#endif
+
+#if defined(USE_DELTA_BDI_CAUTION) || defined(USE_DELTA_BDI_DANGER)
+const char *control_name(uint16_t addr) {
+  switch (addr) {
+    case REG_OPERATING_MODE:
+      return "operating mode";
+    case REG_BACKUP_RESERVE:
+      return "backup reserve";
+    case REG_PROTECTION_LIMIT:
+      return "protection limit";
+    case REG_EXPORT_LIMIT:
+      return "export limit";
+    case REG_MAX_CHARGE_RATE:
+      return "max charge rate";
+    case REG_MAX_DISCHARGE_RATE:
+      return "max discharge rate";
+    case REG_SELF_CONSUMPTION_START:
+      return "self-consumption start";
+    case REG_SELF_CONSUMPTION_END:
+      return "self-consumption end";
+    case REG_SYSTEM_SLEEP:
+    case REG_SLEEP_SAVED:
+      return "sleep mode";
+    case REG_SOLAR_ONLY:
+      return "solar only";
+    case REG_DS_SHUTDOWN:
+      return "Dark Start Battery shutdown";
+    case REG_ZERO_EXPORT:
+      return "zero export";
+    default:
+      return "register";
+  }
+}
+
+const char *refusal_reason(Refusal refusal) {
+  switch (refusal) {
+    case Refusal::NONE:
+      return "allowed";
+    case Refusal::NOT_ON_ALLOWLIST:
+      return "register is not on the write allowlist";
+    case Refusal::OUT_OF_RANGE:
+      return "value is out of range";
+    case Refusal::UNVERIFIED:
+      return "inverter fingerprint is not verified";
+    case Refusal::STALE:
+      return "inverter data is stale";
+    case Refusal::NOT_ARMED:
+      return "Acknowledge risk is not on";
+    case Refusal::BUSY:
+      return "another write is in progress";
+    case Refusal::LIMITS_UNKNOWN:
+      return "backup reserve and protection limit have not been read yet";
+    case Refusal::PROTECTION_ABOVE_RESERVE:
+      return "protection limit would be above backup reserve";
+    case Refusal::GRID_NOT_CONNECTED:
+      return "grid status is not Connected";
+    case Refusal::EMS_UNKNOWN:
+      return "EMS state (46132) has not been read yet";
+    case Refusal::WRONG_SLEEP_REGISTER:
+      return "this sleep register does not apply with the current EMS state";
+    case Refusal::NEEDS_EMS_ENABLED:
+      return "Solar Only needs EMS enabled";
+    case Refusal::NEEDS_GRID_TIED_ONLY:
+      return "Solar Only can only be turned off on a Grid-Tied Only system";
+    case Refusal::DS_STATE_UNKNOWN:
+      return "Dark Start Battery state (40413) has not been read yet";
+    case Refusal::DS_NOT_ISOLATED:
+      return "turn off the AC breaker and DC switch before shutting down the Dark Start Battery";
+    default:
+      return "refused";
+  }
+}
+#endif
+
+#ifdef USE_DELTA_BDI_DANGER
+// Danger actions. Each is compiled in only when listed under danger_controls.actions. Zero export can be a condition of
+// the utility's interconnection approval.
+const DangerAction DANGER_ACTIONS[] = {
+#ifdef USE_DELTA_BDI_DANGER_ZERO_EXPORT
+    {"Enable zero export", "ZERO EXPORT ON", REG_ZERO_EXPORT, 1},
+    {"Disable zero export", "ZERO EXPORT OFF", REG_ZERO_EXPORT, 0},
+#endif
+};
+const size_t DANGER_ACTIONS_COUNT = sizeof(DANGER_ACTIONS) / sizeof(DANGER_ACTIONS[0]);
+
+const DangerAction *find_danger_action(const char *label) {
+  for (const auto &a : DANGER_ACTIONS) {
+    if (std::strcmp(a.label, label) == 0)
+      return &a;
+  }
+  return nullptr;
+}
+
+Refusal check_danger(const DangerGate &gate) {
+  if (!gate.verified)
+    return Refusal::UNVERIFIED;
+  if (!gate.fresh)
+    return Refusal::STALE;
+  if (!gate.grid_connected)
+    return Refusal::GRID_NOT_CONNECTED;
+  if (gate.busy)
+    return Refusal::BUSY;
+  return Refusal::NONE;
+}
+
+Frame danger_frame(const DangerAction &action) {
+  Frame f;
+  if (find_danger_action(action.label) != &action)
+    return f;
+  push(f, MODBUS_ADDR);
+  push(f, FN_WRITE_SINGLE);
+  push(f, action.addr >> 8);
+  push(f, action.addr & 0xFF);
+  push(f, action.value >> 8);
+  push(f, action.value & 0xFF);
+  push_modbus_crc(f);
+  return f;
+}
+
+void DangerChallenge::issue(const DangerAction *action, uint16_t code, uint32_t now) {
+  this->action_ = action;
+  this->code_ = code;
+  this->since_ = now;
+}
+
+size_t DangerChallenge::expected(char *out, size_t out_len) const {
+  if (out_len == 0)
+    return 0;
+  if (this->action_ == nullptr) {
+    out[0] = '\0';
+    return 0;
+  }
+  int n = std::snprintf(out, out_len, "%s %04u", this->action_->phrase, this->code_);
+  return n < 0 ? 0 : (size_t(n) < out_len ? size_t(n) : out_len - 1);
+}
+
+// One try per code: any answer, right or wrong, uses it up. Spaces around the answer are ignored; case is not.
+ChallengeResult DangerChallenge::confirm(const char *typed, uint32_t now, const DangerAction **confirmed) {
+  *confirmed = nullptr;
+  if (this->action_ == nullptr)
+    return ChallengeResult::NO_CHALLENGE;
+  bool in_time = this->active(now);
+  char want[DANGER_PROMPT_LEN];
+  this->expected(want, sizeof(want));
+  const DangerAction *action = this->action_;
+  this->clear();
+  if (!in_time)
+    return ChallengeResult::EXPIRED;
+  while (*typed == ' ')
+    typed++;
+  size_t len = std::strlen(typed);
+  while (len > 0 && typed[len - 1] == ' ')
+    len--;
+  if (len != std::strlen(want) || std::strncmp(typed, want, len) != 0)
+    return ChallengeResult::MISMATCH;
+  *confirmed = action;
+  return ChallengeResult::OK;
 }
 #endif
 

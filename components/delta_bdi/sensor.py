@@ -7,6 +7,7 @@ from esphome.const import (
     DEVICE_CLASS_DURATION,
     DEVICE_CLASS_FREQUENCY,
     DEVICE_CLASS_POWER,
+    DEVICE_CLASS_TIMESTAMP,
     DEVICE_CLASS_VOLTAGE,
     ENTITY_CATEGORY_DIAGNOSTIC,
     STATE_CLASS_MEASUREMENT,
@@ -19,7 +20,13 @@ from esphome.const import (
 )
 from esphome.types import ConfigType
 
-from . import CONF_DELTA_BDI_ID, DELTA_BDI_COMPONENT_SCHEMA, final_validate_platform
+from . import (
+    CONF_CAUTION_CONTROLS,
+    CONF_DELTA_BDI_ID,
+    DELTA_BDI_COMPONENT_SCHEMA,
+    final_validate_platform,
+    final_validate_tiers,
+)
 
 DEPENDENCIES = ["delta_bdi"]
 
@@ -100,6 +107,11 @@ SENSORS = {
         entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
         icon="mdi:fuse",
     ),
+    "dark_start_shutdown": sensor.sensor_schema(
+        device_class=DEVICE_CLASS_TIMESTAMP,
+        entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
+        icon="mdi:battery-off-outline",
+    ),
     "data_age": sensor.sensor_schema(
         unit_of_measurement=UNIT_SECOND,
         accuracy_decimals=0,
@@ -115,7 +127,12 @@ CONFIG_SCHEMA = DELTA_BDI_COMPONENT_SCHEMA.extend(
 )
 
 
-FINAL_VALIDATE_SCHEMA = final_validate_platform(())
+_check_platform = final_validate_platform(())
+_check_tiers = final_validate_tiers({"dark_start_shutdown": CONF_CAUTION_CONTROLS})
+
+
+def FINAL_VALIDATE_SCHEMA(config: ConfigType) -> ConfigType:
+    return _check_tiers(_check_platform(config))
 
 
 async def to_code(config: ConfigType) -> None:

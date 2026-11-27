@@ -184,7 +184,101 @@ static void test_grid_status() {
   CHECK(std::strcmp(grid_status_name(GridStatus::GRID_OFF), "Grid off") == 0);
 }
 
+static Reply feed_all(Reassembler &r, const std::vector<uint8_t> &v) { return r.feed(v.data(), v.size()); }
+
+static void test_identity_allowlist() {
+  CHECK(find_read(REG_D2D_VERSION) != nullptr && find_read(REG_D2D_VERSION)->count == 2);
+  CHECK(find_read(REG_WHB_VERSION) != nullptr && find_read(REG_WHB_VERSION)->count == 2);
+  CHECK(find_read(REG_GRID_TIED_ONLY) != nullptr && find_read(REG_GRID_TIED_ONLY)->count == 1);
+  CHECK(find_read(REG_BUSBAR_CAPACITY) != nullptr && find_read(REG_BUSBAR_CAPACITY)->count == 1);
+  CHECK(find_read(REG_BMS1_VERSION) != nullptr && find_read(REG_BMS1_VERSION)->count == 2);
+  CHECK(find_read(REG_BMS2_VERSION) != nullptr && find_read(REG_BMS2_VERSION)->count == 2);
+  CHECK(!framed_request(120, 5).empty());
+  CHECK(!framed_request(121, 5).empty());
+  CHECK(!framed_request(123, 5).empty());
+  CHECK(framed_request(110, 3).empty());
+  Frame sys = framed_request(120, 5);
+  CHECK(sys.len == 9 && sys.data[4] == 120 && sys.data[5] == 5 && sys.data[8] == 0x03);
+  CHECK(crc16_framed(sys.data + 1, 5) == uint16_t(sys.data[6] | (sys.data[7] << 8)));
+}
+
+static void test_identity_decoders() {
+  char buf[VERSION_LEN];
+  Reassembler r;
+  Reply v = feed_all(r, framed_reply(0x06, 120, 5, {1, 2, 3, 0}));
+  CHECK(v.kind == ReplyKind::FRAMED && v.fn == 120 && v.sub == 5);
+  CHECK(format_framed_version(v.data, v.data_len, buf, sizeof(buf)) && std::strcmp(buf, "1.2.3") == 0);
+  CHECK(format_framed_version(v.data, 2, buf, sizeof(buf)) == false);
+  Reply nak = feed_all(r, framed_reply(0x15, 121, 5, {}));
+  CHECK(nak.kind == ReplyKind::FRAMED_NAK && nak.fn == 121 && nak.sub == 5);
+
+  Reply d2d = feed_all(r, modbus_reply({0x01, 0x65, 0xB3, 0x56, 0x00, 0x02, 0x04, 0x01, 0x00, 0x00, 0x02}));
+  CHECK(d2d.kind == ReplyKind::READ && d2d.addr == REG_D2D_VERSION && d2d.value == 0x01000002);
+  CHECK(format_d2d_version(d2d.value, buf, sizeof(buf)) && std::strcmp(buf, "2.1.0") == 0);
+  CHECK(format_d2d_version(0xFFFFFFFF, buf, sizeof(buf)) && std::strcmp(buf, "N/A") == 0);
+  CHECK(format_d2d_version(0x00FFFFFF, buf, sizeof(buf)) && std::strcmp(buf, "255.0.255") == 0);
+
+  CHECK(format_whb_version(65545, buf, sizeof(buf)) && std::strcmp(buf, "0.1.0.9") == 0);
+  CHECK(format_whb_version(0xFFFFFFFF, buf, sizeof(buf)) && std::strcmp(buf, "N/A") == 0);
+  CHECK(format_whb_version(0, buf, sizeof(buf)) && std::strcmp(buf, "N/A") == 0);
+
+  CHECK(!bms_present(0xFFFFFFFF));
+  CHECK(!bms_present(0));
+  CHECK(bms_present(0x01020304));
+
+  char serial[SERIAL_LEN];
+  Reply sn = feed_all(r, framed_reply(0x06, 0, 9, {'0', '1', '2', '3', '4', '5'}));
+  CHECK(sn.kind == ReplyKind::FRAMED && sn.fn == 0 && sn.sub == 9);
+  CHECK(format_serial(sn.data, sn.data_len, serial, sizeof(serial)) && std::strcmp(serial, "012345") == 0);
+  const uint8_t bad[] = {'0', 0x01};
+  CHECK(format_serial(bad, 2, serial, sizeof(serial)) == false);
+
+  char model[MODEL_LEN];
+  CHECK(model_from_name("E4_BDI_TEST SN:0000", model, sizeof(model)) && std::strcmp(model, "E4_BDI") == 0);
+  CHECK(model_from_name("FR:R20", model, sizeof(model)) == false);
+  CHECK(model_from_name("", model, sizeof(model)) == false);
+
+  CHECK(std::strcmp(grid_tie_name(GridTie::BACKUP_READY), "Backup Ready") == 0);
+  CHECK(std::strcmp(grid_tie_name(GridTie::GRID_TIED_ONLY), "Grid-Tied Only") == 0);
+}
+
+static void test_fingerprint() {
+  Identity id;
+  char fp[FINGERPRINT_LEN];
+  CHECK(format_fingerprint(id, fp, sizeof(fp)) == 0 && fp[0] == '\0');
+  std::strcpy(id.model, "E4_BDI");
+  std::strcpy(id.system, "1.2.3");
+  std::strcpy(id.power, "1.0.4");
+  std::strcpy(id.safety, "N/A");
+  std::strcpy(id.d2d, "2.1.0");
+  std::strcpy(id.whb, "0.1.0.9");
+  CHECK(!id.complete());
+  id.grid_tie = GridTie::BACKUP_READY;
+  CHECK(id.complete());
+  CHECK(format_fingerprint(id, fp, sizeof(fp)) > 0);
+  CHECK(std::strcmp(fp, "E4_BDI sys 1.2.3 pwr 1.0.4 safety N/A d2d 2.1.0 whb 0.1.0.9 backup-ready") == 0);
+  id.grid_tie = GridTie::GRID_TIED_ONLY;
+  format_fingerprint(id, fp, sizeof(fp));
+  CHECK(std::strstr(fp, "grid-tied-only") != nullptr);
+  CHECK(!is_known_fingerprint(fp));
+  CHECK(!is_known_fingerprint(""));
+  CHECK(!is_known_fingerprint(nullptr));
+  id.clear();
+  CHECK(!id.complete() && id.model[0] == '\0');
+}
+
+static void test_battery_registers() {
+  CHECK(is_battery_register(REG_BATTERY_SOC));
+  CHECK(is_battery_register(REG_BATTERY_FAULTS));
+  CHECK(!is_battery_register(REG_GRID_POWER));
+  CHECK(!is_battery_register(REG_BMS1_VERSION));
+}
+
 int main() {
+  test_identity_allowlist();
+  test_identity_decoders();
+  test_fingerprint();
+  test_battery_registers();
   test_known_frames();
   test_read_frames();
   test_allowlist_refuses();

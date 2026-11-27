@@ -1,0 +1,23 @@
+esphome:
+  name: delta-bdi-discovery
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+logger:
+
+external_components:
+  - source:
+      type: local
+      path: ../../../components
+
+esp32_ble_tracker:
+
+delta_bdi:
+
+text_sensor:
+  - platform: delta_bdi
+    discovered:
+      name: Discovered Delta BDI

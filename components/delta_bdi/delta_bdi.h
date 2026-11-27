@@ -1,6 +1,8 @@
 #pragma once
 
-#ifdef USE_ESP32
+#include "esphome/core/defines.h"
+
+#if defined(USE_ESP32) && defined(USE_DELTA_BDI_CLIENT)
 
 #include <esp_gattc_api.h>
 
@@ -18,6 +20,7 @@
 #include "esphome/components/text_sensor/text_sensor.h"
 #endif
 
+#include "listener.h"
 #include "protocol.h"
 
 namespace esphome::delta_bdi {
@@ -26,7 +29,7 @@ namespace espbt = esphome::esp32_ble_tracker;
 
 // Hub for one inverter: owns the BLE link, opening sequence, request pacing, keep-alive and data freshness.
 // It never builds frames itself (see protocol.h). When the link drops, entities keep their last good value.
-class DeltaBdi : public ble_client::BLEClientNode, public PollingComponent {
+class DeltaBdi : public ble_client::BLEClientNode, public DeltaBdiListener, public PollingComponent {
 #ifdef USE_SENSOR
   SUB_SENSOR(grid_power)
   SUB_SENSOR(load_power)
@@ -45,6 +48,7 @@ class DeltaBdi : public ble_client::BLEClientNode, public PollingComponent {
   SUB_SENSOR(inverter_state_code)
   SUB_SENSOR(op_state_code)
   SUB_SENSOR(grid_presence_code)
+  SUB_SENSOR(busbar_rating)
 #endif
 #ifdef USE_BINARY_SENSOR
   SUB_BINARY_SENSOR(link_connected)
@@ -54,6 +58,7 @@ class DeltaBdi : public ble_client::BLEClientNode, public PollingComponent {
   SUB_BINARY_SENSOR(grid_meter_online)
   SUB_BINARY_SENSOR(solar_meter_online)
   SUB_BINARY_SENSOR(cloud_connected)
+  SUB_BINARY_SENSOR(battery_installed)
 #endif
 #ifdef USE_TEXT_SENSOR
   SUB_TEXT_SENSOR(running_mode)
@@ -77,9 +82,19 @@ class DeltaBdi : public ble_client::BLEClientNode, public PollingComponent {
   SUB_TEXT_SENSOR(unidentified_40390)
   SUB_TEXT_SENSOR(unidentified_40392)
   SUB_TEXT_SENSOR(unidentified_40396)
+  SUB_TEXT_SENSOR(model)
+  SUB_TEXT_SENSOR(serial_number)
+  SUB_TEXT_SENSOR(system_version)
+  SUB_TEXT_SENSOR(power_version)
+  SUB_TEXT_SENSOR(safety_version)
+  SUB_TEXT_SENSOR(d2d_version)
+  SUB_TEXT_SENSOR(whb_version)
+  SUB_TEXT_SENSOR(installation_type)
+  SUB_TEXT_SENSOR(fingerprint)
 #endif
 
  public:
+  DeltaBdi() { this->parent_ = nullptr; }
   void setup() override;
   void update() override;
   void dump_config() override;
@@ -88,6 +103,7 @@ class DeltaBdi : public ble_client::BLEClientNode, public PollingComponent {
 
   bool is_link_up() const { return this->link_up_; }
   bool is_fresh() const;
+  bool writes_allowed() const { return this->fingerprint_known_; }
 
  protected:
   enum FaultWord : uint8_t {
@@ -111,6 +127,13 @@ class DeltaBdi : public ble_client::BLEClientNode, public PollingComponent {
   void set_fault_(FaultWord word, uint32_t bits);
   void update_grid_status_();
   void observe_unidentified_(size_t index, uint16_t addr, uint32_t value);
+  bool send_identity_read_();
+  bool send_poll_read_();
+  void handle_identity_framed_(const Reply &reply);
+  void set_identity_field_(char *field, const char *value);
+  void update_battery_(size_t index, uint32_t version);
+  void update_fingerprint_();
+  bool is_own_advert(const ble_device_base::ESPBTDevice &device, const char *model) override;
 #ifdef USE_TEXT_SENSOR
   void publish_fault_text_(text_sensor::TextSensor *sensor, const char *const *names, uint32_t bits);
   void publish_code_text_(text_sensor::TextSensor *sensor, const char *name, uint32_t code);
@@ -137,8 +160,17 @@ class DeltaBdi : public ble_client::BLEClientNode, public PollingComponent {
   bool grid_status_known_{false};
   uint32_t unidentified_last_[3]{};
   bool unidentified_seen_[3]{};
+  Identity identity_;
+  size_t identity_next_{0};
+  bool identity_pending_{false};
+  enum class Battery : uint8_t { UNKNOWN, PRESENT, ABSENT };
+  Battery battery_{Battery::UNKNOWN};
+  uint8_t bms_seen_{0};
+  uint8_t bms_present_{0};
+  char fingerprint_[FINGERPRINT_LEN]{};
+  bool fingerprint_known_{false};
 };
 
 }  // namespace esphome::delta_bdi
 
-#endif  // USE_ESP32
+#endif  // USE_ESP32 && USE_DELTA_BDI_CLIENT

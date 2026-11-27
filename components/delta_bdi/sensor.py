@@ -19,7 +19,7 @@ from esphome.const import (
 )
 from esphome.types import ConfigType
 
-from . import CONF_DELTA_BDI_ID, DELTA_BDI_COMPONENT_SCHEMA
+from . import CONF_DELTA_BDI_ID, DELTA_BDI_COMPONENT_SCHEMA, final_validate_platform
 
 DEPENDENCIES = ["delta_bdi"]
 
@@ -93,6 +93,13 @@ SENSORS = {
     "inverter_state_code": _code(),
     "op_state_code": _code(),
     "grid_presence_code": _code(),
+    "busbar_rating": sensor.sensor_schema(
+        unit_of_measurement=UNIT_AMPERE,
+        accuracy_decimals=0,
+        device_class=DEVICE_CLASS_CURRENT,
+        entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
+        icon="mdi:fuse",
+    ),
     "data_age": sensor.sensor_schema(
         unit_of_measurement=UNIT_SECOND,
         accuracy_decimals=0,
@@ -106,6 +113,9 @@ SENSORS = {
 CONFIG_SCHEMA = DELTA_BDI_COMPONENT_SCHEMA.extend(
     {cv.Optional(key): schema for key, schema in SENSORS.items()}
 )
+
+
+FINAL_VALIDATE_SCHEMA = final_validate_platform(())
 
 
 async def to_code(config: ConfigType) -> None:

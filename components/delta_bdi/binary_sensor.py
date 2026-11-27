@@ -9,7 +9,7 @@ from esphome.const import (
 )
 from esphome.types import ConfigType
 
-from . import CONF_DELTA_BDI_ID, DELTA_BDI_COMPONENT_SCHEMA
+from . import CONF_DELTA_BDI_ID, DELTA_BDI_COMPONENT_SCHEMA, final_validate_platform
 
 DEPENDENCIES = ["delta_bdi"]
 
@@ -39,11 +39,18 @@ BINARY_SENSORS = {
         device_class=DEVICE_CLASS_CONNECTIVITY,
         entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
     ),
+    "battery_installed": binary_sensor.binary_sensor_schema(
+        entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
+        icon="mdi:home-battery-outline",
+    ),
 }
 
 CONFIG_SCHEMA = DELTA_BDI_COMPONENT_SCHEMA.extend(
     {cv.Optional(key): schema for key, schema in BINARY_SENSORS.items()}
 )
+
+
+FINAL_VALIDATE_SCHEMA = final_validate_platform(())
 
 
 async def to_code(config: ConfigType) -> None:

@@ -38,6 +38,8 @@ sensor:
       name: Truck DC voltage
     truck_dc_current:
       name: Truck DC current
+    busbar_rating:
+      name: Busbar rating
     battery_charge_power:
       name: Battery charge power
     battery_discharge_power:
@@ -75,6 +77,8 @@ binary_sensor:
       name: Solar meter online
     cloud_connected:
       name: Delta cloud connected
+    battery_installed:
+      name: Battery installed
 
 text_sensor:
   - platform: delta_bdi
@@ -120,3 +124,23 @@ text_sensor:
       name: Unidentified 40392
     unidentified_40396:
       name: Unidentified 40396
+    model:
+      name: Model
+    serial_number:
+      name: Serial number
+    system_version:
+      name: System version
+    power_version:
+      name: Power version
+    safety_version:
+      name: Safety version
+    d2d_version:
+      name: D2D version
+    whb_version:
+      name: WHB version
+    installation_type:
+      name: Installation type
+    fingerprint:
+      name: Fingerprint
+    discovered:
+      name: Discovered

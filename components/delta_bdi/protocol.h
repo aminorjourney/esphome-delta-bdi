@@ -43,6 +43,13 @@ static constexpr uint16_t REG_UNIDENTIFIED_40390 = 40390;
 static constexpr uint16_t REG_UNIDENTIFIED_40392 = 40392;
 static constexpr uint16_t REG_UNIDENTIFIED_40396 = 40396;
 
+static constexpr uint16_t REG_WHB_VERSION = 40482;
+static constexpr uint16_t REG_GRID_TIED_ONLY = 40492;
+static constexpr uint16_t REG_BUSBAR_CAPACITY = 40494;
+static constexpr uint16_t REG_D2D_VERSION = 45910;
+static constexpr uint16_t REG_BMS1_VERSION = 50114;
+static constexpr uint16_t REG_BMS2_VERSION = 50314;
+
 static constexpr uint16_t REG_HANDSHAKE = 51030;
 
 // WHB (Whole Home Backup transfer box) status: bits 0-4 are faults; bit 6 (grid present) and bit 7 (grid relay
@@ -68,9 +75,16 @@ static constexpr FramedSpec FRAMED_EMS_FAULTS{1, 51};
 static constexpr FramedSpec FRAMED_SYSTEM_FAULTS{120, 2};
 static constexpr FramedSpec FRAMED_SERIAL{0, 9};
 static constexpr FramedSpec FRAMED_KEEPALIVE{1, 1};
+static constexpr FramedSpec FRAMED_SYSTEM_VERSION{120, 5};
+static constexpr FramedSpec FRAMED_POWER_VERSION{121, 5};
+static constexpr FramedSpec FRAMED_SAFETY_VERSION{123, 5};
 
 extern const ReadSpec POLL_READS[];
 extern const size_t POLL_READS_COUNT;
+extern const ReadSpec IDENTITY_READS[];
+extern const size_t IDENTITY_READS_COUNT;
+extern const FramedSpec FRAMED_IDENTITY_READS[];
+extern const size_t FRAMED_IDENTITY_READS_COUNT;
 extern const FramedSpec FRAMED_FAULT_READS[];
 extern const size_t FRAMED_FAULT_READS_COUNT;
 
@@ -139,5 +153,38 @@ extern const char *const FAULT_NAMES_TRUCK_DC[32];
 extern const char *const FAULT_NAMES_BACKUP_TRANSFER[32];
 
 size_t format_fault_bits(const char *const *names, uint32_t bits, char *out, size_t out_len);
+
+bool is_battery_register(uint16_t addr);
+
+static constexpr size_t VERSION_LEN = 16;
+static constexpr size_t SERIAL_LEN = 24;
+static constexpr size_t MODEL_LEN = 8;
+static constexpr size_t FINGERPRINT_LEN = 128;
+
+bool format_framed_version(const uint8_t *data, size_t len, char *out, size_t out_len);
+bool format_d2d_version(uint32_t value, char *out, size_t out_len);
+bool format_whb_version(uint32_t value, char *out, size_t out_len);
+bool bms_present(uint32_t version);
+bool format_serial(const uint8_t *data, size_t len, char *out, size_t out_len);
+bool model_from_name(const char *name, char *out, size_t out_len);
+
+enum class GridTie : uint8_t { UNKNOWN, BACKUP_READY, GRID_TIED_ONLY };
+const char *grid_tie_name(GridTie tie);
+
+struct Identity {
+  char model[MODEL_LEN]{};
+  char system[VERSION_LEN]{};
+  char power[VERSION_LEN]{};
+  char safety[VERSION_LEN]{};
+  char d2d[VERSION_LEN]{};
+  char whb[VERSION_LEN]{};
+  GridTie grid_tie{GridTie::UNKNOWN};
+
+  bool complete() const;
+  void clear() { *this = Identity{}; }
+};
+
+size_t format_fingerprint(const Identity &id, char *out, size_t out_len);
+bool is_known_fingerprint(const char *fingerprint);
 
 }  // namespace esphome::delta_bdi

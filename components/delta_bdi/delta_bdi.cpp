@@ -1,10 +1,11 @@
 #include "delta_bdi.h"
 
-#ifdef USE_ESP32
+#if defined(USE_ESP32) && defined(USE_DELTA_BDI_CLIENT)
 
 #include <cinttypes>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 
 #include "esphome/core/hal.h"
 #include "esphome/core/helpers.h"
@@ -27,6 +28,7 @@ static constexpr uint32_t KEEPALIVE_AFTER_MS = 25000;
 static constexpr uint32_t FRESH_FOR_MS = 30000;
 static constexpr uint32_t FRESHNESS_INTERVAL_MS = 5000;
 static constexpr uint32_t KEEPALIVE_INTERVAL_MS = 1000;
+static constexpr uint32_t IDENTITY_INTERVAL_MS = 600000;
 
 // One request per 500 ms tick, which the E4_BDI accepts as of its 2026-11 firmware. WHB status (grid flags) and
 // running mode get fixed slots every 5 s so outages show quickly; while off grid, truck DC voltage and power do too.
@@ -45,6 +47,13 @@ static constexpr int16_t NOT_AVAILABLE = -1;
 void DeltaBdi::setup() {
   this->set_interval("freshness", FRESHNESS_INTERVAL_MS, [this]() { this->check_freshness_(); });
   this->set_interval("keepalive", KEEPALIVE_INTERVAL_MS, [this]() { this->check_keepalive_(); });
+  this->set_interval("identity", IDENTITY_INTERVAL_MS, [this]() {
+    if (!this->link_up_)
+      return;
+    this->identity_next_ = 0;
+    this->identity_pending_ = true;
+    this->bms_seen_ = 0;
+  });
 }
 
 void DeltaBdi::dump_config() {
@@ -68,6 +77,7 @@ void DeltaBdi::dump_config() {
   LOG_SENSOR("  ", "Inverter state code", this->inverter_state_code_sensor_);
   LOG_SENSOR("  ", "Op state code", this->op_state_code_sensor_);
   LOG_SENSOR("  ", "Grid presence code", this->grid_presence_code_sensor_);
+  LOG_SENSOR("  ", "Busbar rating", this->busbar_rating_sensor_);
 #endif
 #ifdef USE_BINARY_SENSOR
   LOG_BINARY_SENSOR("  ", "Link connected", this->link_connected_binary_sensor_);
@@ -77,6 +87,7 @@ void DeltaBdi::dump_config() {
   LOG_BINARY_SENSOR("  ", "Grid meter online", this->grid_meter_online_binary_sensor_);
   LOG_BINARY_SENSOR("  ", "Solar meter online", this->solar_meter_online_binary_sensor_);
   LOG_BINARY_SENSOR("  ", "Cloud connected", this->cloud_connected_binary_sensor_);
+  LOG_BINARY_SENSOR("  ", "Battery installed", this->battery_installed_binary_sensor_);
 #endif
 #ifdef USE_TEXT_SENSOR
   LOG_TEXT_SENSOR("  ", "Running mode", this->running_mode_text_sensor_);
@@ -100,6 +111,15 @@ void DeltaBdi::dump_config() {
   LOG_TEXT_SENSOR("  ", "Unidentified 40390", this->unidentified_40390_text_sensor_);
   LOG_TEXT_SENSOR("  ", "Unidentified 40392", this->unidentified_40392_text_sensor_);
   LOG_TEXT_SENSOR("  ", "Unidentified 40396", this->unidentified_40396_text_sensor_);
+  LOG_TEXT_SENSOR("  ", "Model", this->model_text_sensor_);
+  LOG_TEXT_SENSOR("  ", "Serial number", this->serial_number_text_sensor_);
+  LOG_TEXT_SENSOR("  ", "System version", this->system_version_text_sensor_);
+  LOG_TEXT_SENSOR("  ", "Power version", this->power_version_text_sensor_);
+  LOG_TEXT_SENSOR("  ", "Safety version", this->safety_version_text_sensor_);
+  LOG_TEXT_SENSOR("  ", "D2D version", this->d2d_version_text_sensor_);
+  LOG_TEXT_SENSOR("  ", "WHB version", this->whb_version_text_sensor_);
+  LOG_TEXT_SENSOR("  ", "Installation type", this->installation_type_text_sensor_);
+  LOG_TEXT_SENSOR("  ", "Fingerprint", this->fingerprint_text_sensor_);
 #endif
 }
 
@@ -140,6 +160,8 @@ void DeltaBdi::update() {
     this->send_(read_frame(slot == SCHEDULE_TRUCK_V_SLOT ? REG_TRUCK_DC_VOLTAGE : REG_TRUCK_DC_POWER));
     return;
   }
+  if (this->identity_pending_ && this->send_identity_read_())
+    return;
   if (this->framed_due_) {
     this->framed_due_ = false;
     const FramedSpec &l = FRAMED_FAULT_READS[this->next_framed_];
@@ -147,9 +169,31 @@ void DeltaBdi::update() {
     this->send_(framed_request(l.cmd, l.sub));
     return;
   }
-  const ReadSpec &r = POLL_READS[this->next_read_];
-  this->next_read_ = (this->next_read_ + 1) % POLL_READS_COUNT;
-  this->send_(read_frame(r.addr));
+  this->send_poll_read_();
+}
+
+bool DeltaBdi::send_identity_read_() {
+  size_t i = this->identity_next_++;
+  if (i < FRAMED_IDENTITY_READS_COUNT)
+    return this->send_(framed_request(FRAMED_IDENTITY_READS[i].cmd, FRAMED_IDENTITY_READS[i].sub));
+  i -= FRAMED_IDENTITY_READS_COUNT;
+  if (i < IDENTITY_READS_COUNT)
+    return this->send_(read_frame(IDENTITY_READS[i].addr));
+  this->identity_pending_ = false;
+  return false;
+}
+
+// With no battery reported, battery registers aren't polled, which leaves the other registers more time. The
+// identity check on each connect and every 10 minutes turns polling back on if a battery appears.
+bool DeltaBdi::send_poll_read_() {
+  for (size_t n = 0; n < POLL_READS_COUNT; n++) {
+    const ReadSpec &r = POLL_READS[this->next_read_];
+    this->next_read_ = (this->next_read_ + 1) % POLL_READS_COUNT;
+    if (this->battery_ == Battery::ABSENT && is_battery_register(r.addr))
+      continue;
+    return this->send_(read_frame(r.addr));
+  }
+  return false;
 }
 
 void DeltaBdi::start_opening_() {
@@ -158,6 +202,13 @@ void DeltaBdi::start_opening_() {
                     [this]() { this->send_(framed_request(FRAMED_SERIAL.cmd, FRAMED_SERIAL.sub)); });
   this->set_timeout("open_handshake", OPEN_HANDSHAKE_DELAY_MS, [this]() { this->send_(handshake_frame()); });
   this->set_timeout("open_done", OPEN_DONE_DELAY_MS, [this]() {
+    Identity fresh;
+    std::memcpy(fresh.model, this->identity_.model, sizeof(fresh.model));
+    this->identity_ = fresh;
+    this->fingerprint_known_ = false;
+    this->identity_next_ = 0;
+    this->identity_pending_ = true;
+    this->bms_seen_ = 0;
     this->link_up_ = true;
     ESP_LOGI(TAG, "Link open; polling");
   });
@@ -485,6 +536,46 @@ void DeltaBdi::handle_read_(uint16_t addr, uint32_t value) {
       this->publish_fault_text_(this->truck_dc_converter_faults_text_sensor_, FAULT_NAMES_TRUCK_DC, value);
 #endif
       break;
+    case REG_D2D_VERSION: {
+      char v[VERSION_LEN];
+      format_d2d_version(value, v, sizeof(v));
+      this->set_identity_field_(this->identity_.d2d, v);
+#ifdef USE_TEXT_SENSOR
+      PUBLISH_STATE(this->d2d_version_text_sensor_, v);
+#endif
+      break;
+    }
+    case REG_WHB_VERSION: {
+      char v[VERSION_LEN];
+      format_whb_version(value, v, sizeof(v));
+      this->set_identity_field_(this->identity_.whb, v);
+#ifdef USE_TEXT_SENSOR
+      PUBLISH_STATE(this->whb_version_text_sensor_, v);
+#endif
+      break;
+    }
+    case REG_GRID_TIED_ONLY:
+      if (value > 1) {
+        ESP_LOGW(TAG, "Unexpected installation type %" PRIu32, value);
+        break;
+      }
+      this->identity_.grid_tie = value == 1 ? GridTie::GRID_TIED_ONLY : GridTie::BACKUP_READY;
+#ifdef USE_TEXT_SENSOR
+      PUBLISH_STATE(this->installation_type_text_sensor_, grid_tie_name(this->identity_.grid_tie));
+#endif
+      this->update_fingerprint_();
+      break;
+    case REG_BUSBAR_CAPACITY:
+#ifdef USE_SENSOR
+      PUBLISH_STATE(this->busbar_rating_sensor_, value);
+#endif
+      break;
+    case REG_BMS1_VERSION:
+      this->update_battery_(0, value);
+      break;
+    case REG_BMS2_VERSION:
+      this->update_battery_(1, value);
+      break;
     case REG_WHB_STATUS:
       this->whb_ = value;
       this->have_whb_ = true;
@@ -507,6 +598,22 @@ void DeltaBdi::handle_read_(uint16_t addr, uint32_t value) {
 // The E4_BDI (2026-11 firmware) refuses the power-stage (121/2) and grid-safety (121/3) fault reads the app polls,
 // replying with a NAK (negative acknowledgement). Publish "Not reported by inverter" rather than guess "None".
 void DeltaBdi::handle_framed_(const Reply &reply) {
+  if (reply.fn == FRAMED_SERIAL.cmd && reply.sub == FRAMED_SERIAL.sub) {
+    char serial[SERIAL_LEN];
+    if (reply.kind == ReplyKind::FRAMED && format_serial(reply.data, reply.data_len, serial, sizeof(serial))) {
+      ESP_LOGD(TAG, "Serial number: %s", serial);
+#ifdef USE_TEXT_SENSOR
+      PUBLISH_STATE(this->serial_number_text_sensor_, serial);
+#endif
+    }
+    return;
+  }
+  for (size_t i = 0; i < FRAMED_IDENTITY_READS_COUNT; i++) {
+    if (FRAMED_IDENTITY_READS[i].cmd == reply.fn && FRAMED_IDENTITY_READS[i].sub == reply.sub) {
+      this->handle_identity_framed_(reply);
+      return;
+    }
+  }
   struct Map {
     FramedSpec spec;
     FaultWord word;
@@ -556,6 +663,94 @@ void DeltaBdi::handle_framed_(const Reply &reply) {
   ESP_LOGD(TAG, "Framed read %u/%u = 0x%" PRIX32, reply.fn, reply.sub, reply.value);
 }
 
+void DeltaBdi::handle_identity_framed_(const Reply &reply) {
+  char v[VERSION_LEN];
+  if (reply.kind == ReplyKind::FRAMED_NAK) {
+    std::snprintf(v, sizeof(v), "N/A");
+  } else if (!format_framed_version(reply.data, reply.data_len, v, sizeof(v))) {
+    ESP_LOGW(TAG, "Short version reply for %u/%u", reply.fn, reply.sub);
+    return;
+  }
+  if (reply.fn == FRAMED_SYSTEM_VERSION.cmd && reply.sub == FRAMED_SYSTEM_VERSION.sub) {
+    this->set_identity_field_(this->identity_.system, v);
+#ifdef USE_TEXT_SENSOR
+    PUBLISH_STATE(this->system_version_text_sensor_, v);
+#endif
+  } else if (reply.fn == FRAMED_POWER_VERSION.cmd && reply.sub == FRAMED_POWER_VERSION.sub) {
+    this->set_identity_field_(this->identity_.power, v);
+#ifdef USE_TEXT_SENSOR
+    PUBLISH_STATE(this->power_version_text_sensor_, v);
+#endif
+  } else if (reply.fn == FRAMED_SAFETY_VERSION.cmd && reply.sub == FRAMED_SAFETY_VERSION.sub) {
+    this->set_identity_field_(this->identity_.safety, v);
+#ifdef USE_TEXT_SENSOR
+    PUBLISH_STATE(this->safety_version_text_sensor_, v);
+#endif
+  }
+}
+
+void DeltaBdi::set_identity_field_(char *field, const char *value) {
+  std::snprintf(field, VERSION_LEN, "%s", value);
+  this->update_fingerprint_();
+}
+
+void DeltaBdi::update_battery_(size_t index, uint32_t version) {
+  uint8_t bit = 1u << index;
+  this->bms_seen_ |= bit;
+  if (bms_present(version)) {
+    this->bms_present_ |= bit;
+  } else {
+    this->bms_present_ &= ~bit;
+  }
+  if (this->bms_seen_ != 0x03)
+    return;
+  Battery now = this->bms_present_ != 0 ? Battery::PRESENT : Battery::ABSENT;
+  if (now == this->battery_)
+    return;
+  this->battery_ = now;
+  ESP_LOGI(TAG, now == Battery::PRESENT ? "Battery reported; polling battery registers"
+                                        : "No battery reported; battery registers not polled");
+#ifdef USE_BINARY_SENSOR
+  PUBLISH_STATE(this->battery_installed_binary_sensor_, now == Battery::PRESENT);
+#endif
+}
+
+void DeltaBdi::update_fingerprint_() {
+  char fp[FINGERPRINT_LEN];
+  if (format_fingerprint(this->identity_, fp, sizeof(fp)) == 0)
+    return;
+  bool known = is_known_fingerprint(fp);
+  bool first = this->fingerprint_[0] == '\0';
+  bool changed = !first && std::strcmp(fp, this->fingerprint_) != 0;
+  this->fingerprint_known_ = known;
+  if (!first && !changed)
+    return;
+  std::memcpy(this->fingerprint_, fp, sizeof(fp));
+  if (changed) {
+    ESP_LOGW(TAG, "Inverter fingerprint changed (firmware update?): %s; writes %s", fp,
+             known ? "allowed" : "locked until this fingerprint is verified");
+  } else {
+    ESP_LOGI(TAG, "Inverter fingerprint: %s (%s)", fp, known ? "verified" : "not verified; writes locked");
+  }
+#ifdef USE_TEXT_SENSOR
+  PUBLISH_STATE(this->fingerprint_text_sensor_, fp);
+#endif
+}
+
+bool DeltaBdi::is_own_advert(const ble_device_base::ESPBTDevice &device, const char *model) {
+  if (this->parent_ == nullptr || device.address_uint64() != this->parent_->get_address())
+    return false;
+  if (std::strcmp(this->identity_.model, model) != 0) {
+    std::snprintf(this->identity_.model, sizeof(this->identity_.model), "%s", model);
+    ESP_LOGD(TAG, "Advertised as %s, RSSI %d dBm", device.get_name().c_str(), device.get_rssi());
+#ifdef USE_TEXT_SENSOR
+    PUBLISH_STATE(this->model_text_sensor_, model);
+#endif
+    this->update_fingerprint_();
+  }
+  return true;
+}
+
 }  // namespace esphome::delta_bdi
 
-#endif  // USE_ESP32
+#endif  // USE_ESP32 && USE_DELTA_BDI_CLIENT

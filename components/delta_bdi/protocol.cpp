@@ -39,6 +39,30 @@ const ReadSpec POLL_READS[] = {
 };
 const size_t POLL_READS_COUNT = sizeof(POLL_READS) / sizeof(POLL_READS[0]);
 
+const ReadSpec IDENTITY_READS[] = {
+    {REG_D2D_VERSION, 2},     {REG_WHB_VERSION, 2},  {REG_GRID_TIED_ONLY, 1},
+    {REG_BUSBAR_CAPACITY, 1}, {REG_BMS1_VERSION, 2}, {REG_BMS2_VERSION, 2},
+};
+const size_t IDENTITY_READS_COUNT = sizeof(IDENTITY_READS) / sizeof(IDENTITY_READS[0]);
+
+const FramedSpec FRAMED_IDENTITY_READS[] = {
+    FRAMED_SYSTEM_VERSION,
+    FRAMED_POWER_VERSION,
+    FRAMED_SAFETY_VERSION,
+};
+const size_t FRAMED_IDENTITY_READS_COUNT = sizeof(FRAMED_IDENTITY_READS) / sizeof(FRAMED_IDENTITY_READS[0]);
+
+static const uint16_t BATTERY_REGISTERS[] = {
+    REG_BATTERY_STATUS, REG_BATTERY_CHARGE_POWER, REG_BATTERY_DISCHARGE_POWER, REG_BATTERY_SOC,
+    REG_BATTERY_SOH,    REG_BATTERY_STATE,        REG_BATTERY_FAULTS,
+};
+
+// Fingerprints (model and firmware) on which writes have been tested, by writing a value and restoring it with
+// read-back. Any other fingerprint, including one changed by a firmware update, stays read-only.
+static const char *const KNOWN_FINGERPRINTS[] = {
+    nullptr,
+};
+
 const FramedSpec FRAMED_FAULT_READS[] = {
     FRAMED_POWER_FAULTS,
     FRAMED_SAFETY_FAULTS,
@@ -48,8 +72,7 @@ const FramedSpec FRAMED_FAULT_READS[] = {
 const size_t FRAMED_FAULT_READS_COUNT = sizeof(FRAMED_FAULT_READS) / sizeof(FRAMED_FAULT_READS[0]);
 
 static const FramedSpec FRAMED_OTHER_READS[] = {
-    FRAMED_SERIAL,
-    FRAMED_KEEPALIVE,
+    FRAMED_SERIAL, FRAMED_KEEPALIVE, FRAMED_SYSTEM_VERSION, FRAMED_POWER_VERSION, FRAMED_SAFETY_VERSION,
 };
 
 static uint16_t crc16_a001(uint16_t crc, const uint8_t *data, size_t len) {
@@ -67,6 +90,10 @@ uint16_t crc16_framed(const uint8_t *data, size_t len) { return crc16_a001(0x000
 
 const ReadSpec *find_read(uint16_t addr) {
   for (const auto &r : POLL_READS) {
+    if (r.addr == addr)
+      return &r;
+  }
+  for (const auto &r : IDENTITY_READS) {
     if (r.addr == addr)
       return &r;
   }
@@ -347,6 +374,115 @@ size_t format_fault_bits(const char *const *names, uint32_t bits, char *out, siz
     n += size_t(w);
   }
   return n < out_len ? n : out_len - 1;
+}
+
+bool is_battery_register(uint16_t addr) {
+  for (uint16_t reg : BATTERY_REGISTERS) {
+    if (reg == addr)
+      return true;
+  }
+  return false;
+}
+
+static const char *const NOT_REPORTED = "N/A";
+
+bool format_framed_version(const uint8_t *data, size_t len, char *out, size_t out_len) {
+  if (len < 3)
+    return false;
+  std::snprintf(out, out_len, "%u.%u.%u", data[0], data[1], data[2]);
+  return true;
+}
+
+// D2D (truck DC-DC converter) version, in the app's byte order: 4th byte, then 1st, then 2nd. All 0xFF means the
+// inverter doesn't report it.
+bool format_d2d_version(uint32_t value, char *out, size_t out_len) {
+  if (value == 0xFFFFFFFF) {
+    std::snprintf(out, out_len, "%s", NOT_REPORTED);
+  } else {
+    std::snprintf(out, out_len, "%u.%u.%u", unsigned(value & 0xFF), unsigned(value >> 24),
+                  unsigned((value >> 16) & 0xFF));
+  }
+  return true;
+}
+
+bool format_whb_version(uint32_t value, char *out, size_t out_len) {
+  if (value == 0 || value == 0xFFFFFFFF) {
+    std::snprintf(out, out_len, "%s", NOT_REPORTED);
+  } else {
+    std::snprintf(out, out_len, "%u.%u.%u.%u", unsigned(value >> 24), unsigned((value >> 16) & 0xFF),
+                  unsigned((value >> 8) & 0xFF), unsigned(value & 0xFF));
+  }
+  return true;
+}
+
+bool bms_present(uint32_t version) { return version != 0 && version != 0xFFFFFFFF; }
+
+bool format_serial(const uint8_t *data, size_t len, char *out, size_t out_len) {
+  if (len == 0 || len + 1 > out_len)
+    return false;
+  for (size_t i = 0; i < len; i++) {
+    if (data[i] < 0x20 || data[i] > 0x7E)
+      return false;
+    out[i] = char(data[i]);
+  }
+  out[len] = '\0';
+  return true;
+}
+
+// The advertised name also carries the serial number, so keep only the model prefix.
+bool model_from_name(const char *name, char *out, size_t out_len) {
+  static const char *const MODELS[] = {"E4_BDI"};
+  for (const char *model : MODELS) {
+    size_t n = std::strlen(model);
+    if (std::strncmp(name, model, n) == 0 && n < out_len) {
+      std::memcpy(out, model, n + 1);
+      return true;
+    }
+  }
+  return false;
+}
+
+const char *grid_tie_name(GridTie tie) {
+  switch (tie) {
+    case GridTie::BACKUP_READY:
+      return "Backup Ready";
+    case GridTie::GRID_TIED_ONLY:
+      return "Grid-Tied Only";
+    default:
+      return "Unknown";
+  }
+}
+
+bool Identity::complete() const {
+  return this->model[0] != '\0' && this->system[0] != '\0' && this->power[0] != '\0' && this->safety[0] != '\0' &&
+         this->d2d[0] != '\0' && this->whb[0] != '\0' && this->grid_tie != GridTie::UNKNOWN;
+}
+
+size_t format_fingerprint(const Identity &id, char *out, size_t out_len) {
+  if (out_len == 0)
+    return 0;
+  if (!id.complete()) {
+    out[0] = '\0';
+    return 0;
+  }
+  int n = std::snprintf(out, out_len, "%s sys %s pwr %s safety %s d2d %s whb %s %s", id.model, id.system, id.power,
+                        id.safety, id.d2d, id.whb,
+                        id.grid_tie == GridTie::GRID_TIED_ONLY ? "grid-tied-only" : "backup-ready");
+  if (n < 0) {
+    out[0] = '\0';
+    return 0;
+  }
+  return size_t(n) < out_len ? size_t(n) : out_len - 1;
+}
+
+bool is_known_fingerprint(const char *fingerprint) {
+  if (fingerprint == nullptr || fingerprint[0] == '\0')
+    return false;
+  for (const char *known : KNOWN_FINGERPRINTS) {
+    if (known != nullptr && std::strcmp(known, fingerprint) == 0)
+      return true;
+  }
+  return false;
 }
 
 }  // namespace esphome::delta_bdi

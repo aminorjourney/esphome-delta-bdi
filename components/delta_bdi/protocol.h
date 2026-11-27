@@ -50,6 +50,15 @@ static constexpr uint16_t REG_D2D_VERSION = 45910;
 static constexpr uint16_t REG_BMS1_VERSION = 50114;
 static constexpr uint16_t REG_BMS2_VERSION = 50314;
 
+static constexpr uint16_t REG_SELF_CONSUMPTION_START = 46550;
+static constexpr uint16_t REG_SELF_CONSUMPTION_END = 46551;
+static constexpr uint16_t REG_EXPORT_LIMIT = 46552;
+static constexpr uint16_t REG_BACKUP_RESERVE = 46554;
+static constexpr uint16_t REG_MAX_CHARGE_RATE = 46555;
+static constexpr uint16_t REG_MAX_DISCHARGE_RATE = 46556;
+static constexpr uint16_t REG_OPERATING_MODE = 46600;
+static constexpr uint16_t REG_PROTECTION_LIMIT = 46606;
+
 static constexpr uint16_t REG_HANDSHAKE = 51030;
 
 // WHB (Whole Home Backup transfer box) status: bits 0-4 are faults; bit 6 (grid present) and bit 7 (grid relay
@@ -186,5 +195,68 @@ struct Identity {
 
 size_t format_fingerprint(const Identity &id, char *out, size_t out_len);
 bool is_known_fingerprint(const char *fingerprint);
+
+#ifdef USE_DELTA_BDI_CAUTION
+extern const ReadSpec CONTROL_READS[];
+extern const size_t CONTROL_READS_COUNT;
+
+struct OperatingMode {
+  uint8_t code;
+  const char *name;
+};
+extern const OperatingMode OPERATING_MODES[];
+extern const size_t OPERATING_MODES_COUNT;
+const char *operating_mode_name(uint32_t code);
+bool operating_mode_code(const char *name, uint8_t *code);
+
+static constexpr uint32_t ACKNOWLEDGE_WINDOW_MS = 60000;
+
+class Acknowledge {
+ public:
+  void arm(uint32_t now) {
+    this->armed_ = true;
+    this->since_ = now;
+  }
+  void disarm() { this->armed_ = false; }
+  bool armed(uint32_t now) const { return this->armed_ && now - this->since_ < ACKNOWLEDGE_WINDOW_MS; }
+  bool consume(uint32_t now) {
+    bool ok = this->armed(now);
+    this->armed_ = false;
+    return ok;
+  }
+
+ protected:
+  bool armed_{false};
+  uint32_t since_{0};
+};
+
+enum class Refusal : uint8_t {
+  NONE,
+  NOT_ON_ALLOWLIST,
+  OUT_OF_RANGE,
+  UNVERIFIED,
+  STALE,
+  NOT_ARMED,
+  BUSY,
+  LIMITS_UNKNOWN,
+  PROTECTION_ABOVE_RESERVE,
+};
+const char *refusal_reason(Refusal refusal);
+
+struct WriteGate {
+  bool verified{false};
+  bool fresh{false};
+  bool armed{false};
+  bool busy{false};
+  bool limits_known{false};
+  int32_t backup_reserve{0};
+  int32_t protection_limit{0};
+};
+
+Refusal check_write_value(uint16_t addr, int32_t value);
+Refusal check_write(const WriteGate &gate, uint16_t addr, int32_t value);
+Frame write_frame(uint16_t addr, int32_t value);
+uint16_t encode_time(uint8_t hour, uint8_t minute);
+#endif
 
 }  // namespace esphome::delta_bdi

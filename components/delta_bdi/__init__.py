@@ -12,6 +12,7 @@ MULTI_CONF = True
 
 CONF_DELTA_BDI_ID = "delta_bdi_id"
 CONF_BLE_CLIENT_ID = ble_client.CONF_BLE_CLIENT_ID
+CONF_CAUTION_CONTROLS = "caution_controls"
 
 delta_bdi_ns = cg.esphome_ns.namespace("delta_bdi")
 DeltaBdiListener = delta_bdi_ns.class_(
@@ -31,6 +32,8 @@ DELTA_BDI_COMPONENT_SCHEMA = cv.Schema(
 def _select_type(config: ConfigType) -> ConfigType:
     if CONF_BLE_CLIENT_ID in config:
         config[CONF_ID].type = DeltaBdi
+    elif config[CONF_CAUTION_CONTROLS]:
+        raise cv.Invalid(f"{CONF_CAUTION_CONTROLS} needs {CONF_BLE_CLIENT_ID}")
     return config
 
 
@@ -40,6 +43,7 @@ CONFIG_SCHEMA = cv.All(
         {
             cv.GenerateID(): cv.declare_id(DeltaBdiListener),
             cv.Optional(CONF_BLE_CLIENT_ID): cv.use_id(ble_client.BLEClient),
+            cv.Optional(CONF_CAUTION_CONTROLS, default=False): cv.boolean,
         }
     )
     .extend(ble_device_base.BLE_DEVICE_SCHEMA)
@@ -70,9 +74,21 @@ def final_validate_platform(allowed: tuple[str, ...] = ()):
     return validate
 
 
+def final_validate_controls(config: ConfigType) -> ConfigType:
+    full = fv.full_config.get()
+    hub_path = full.get_path_for_id(config[CONF_DELTA_BDI_ID])[:-1]
+    if not full.get_config_for_path(hub_path).get(CONF_CAUTION_CONTROLS):
+        raise cv.Invalid(
+            f"delta_bdi controls need {CONF_CAUTION_CONTROLS}: true on the delta_bdi hub"
+        )
+    return config
+
+
 async def to_code(config: ConfigType) -> None:
     if CONF_BLE_CLIENT_ID in config:
         cg.add_define("USE_DELTA_BDI_CLIENT")
+        if config[CONF_CAUTION_CONTROLS]:
+            cg.add_define("USE_DELTA_BDI_CAUTION")
         var = cg.new_Pvariable(config[CONF_ID])
         await cg.register_component(var, config)
         await ble_client.register_ble_node(var, config)

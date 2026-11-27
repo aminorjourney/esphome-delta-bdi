@@ -20,6 +20,7 @@
 #include "esphome/components/text_sensor/text_sensor.h"
 #endif
 
+#include "controls.h"
 #include "listener.h"
 #include "protocol.h"
 
@@ -105,6 +106,30 @@ class DeltaBdi : public ble_client::BLEClientNode, public DeltaBdiListener, publ
   bool is_fresh() const;
   bool writes_allowed() const { return this->fingerprint_known_; }
 
+#ifdef USE_DELTA_BDI_CAUTION
+  void request_write(uint16_t addr, int32_t value);
+  void set_acknowledge(bool on);
+  void republish_control(uint16_t addr);
+#ifdef USE_NUMBER
+  void add_control_number(DeltaBdiNumber *number) {
+    if (this->number_count_ < MAX_CONTROL_NUMBERS)
+      this->numbers_[this->number_count_++] = number;
+  }
+#endif
+#ifdef USE_SELECT
+  void set_operating_mode_select(DeltaBdiModeSelect *select) { this->operating_mode_select_ = select; }
+#endif
+#ifdef USE_DATETIME_TIME
+  void add_control_time(DeltaBdiTime *time) {
+    if (this->time_count_ < MAX_CONTROL_TIMES)
+      this->times_[this->time_count_++] = time;
+  }
+#endif
+#ifdef USE_SWITCH
+  void set_acknowledge_risk_switch(DeltaBdiAcknowledgeSwitch *sw) { this->acknowledge_risk_switch_ = sw; }
+#endif
+#endif
+
  protected:
   enum FaultWord : uint8_t {
     FAULT_POWER_STAGE,
@@ -128,6 +153,13 @@ class DeltaBdi : public ble_client::BLEClientNode, public DeltaBdiListener, publ
   void update_grid_status_();
   void observe_unidentified_(size_t index, uint16_t addr, uint32_t value);
   bool send_identity_read_();
+#ifdef USE_DELTA_BDI_CAUTION
+  bool send_write_step_();
+  void handle_write_reply_(const Reply &reply);
+  void publish_control_(uint16_t addr, uint32_t value);
+  void check_acknowledge_();
+  void publish_acknowledge_(bool on);
+#endif
   bool send_poll_read_();
   void handle_identity_framed_(const Reply &reply);
   void set_identity_field_(char *field, const char *value);
@@ -169,6 +201,35 @@ class DeltaBdi : public ble_client::BLEClientNode, public DeltaBdiListener, publ
   uint8_t bms_present_{0};
   char fingerprint_[FINGERPRINT_LEN]{};
   bool fingerprint_known_{false};
+#ifdef USE_DELTA_BDI_CAUTION
+  enum class WriteState : uint8_t { IDLE, QUEUED, AWAIT_ACK, READBACK, AWAIT_READBACK };
+  WriteState write_state_{WriteState::IDLE};
+  uint16_t write_addr_{0};
+  int32_t write_value_{0};
+  Acknowledge acknowledge_;
+  bool acknowledge_on_{false};
+  int32_t backup_reserve_{0};
+  int32_t protection_limit_{0};
+  uint8_t limits_seen_{0};
+  uint32_t control_values_[8]{};
+  uint16_t control_seen_{0};
+#ifdef USE_NUMBER
+  static constexpr size_t MAX_CONTROL_NUMBERS = 5;
+  DeltaBdiNumber *numbers_[MAX_CONTROL_NUMBERS]{};
+  size_t number_count_{0};
+#endif
+#ifdef USE_DATETIME_TIME
+  static constexpr size_t MAX_CONTROL_TIMES = 2;
+  DeltaBdiTime *times_[MAX_CONTROL_TIMES]{};
+  size_t time_count_{0};
+#endif
+#ifdef USE_SELECT
+  DeltaBdiModeSelect *operating_mode_select_{nullptr};
+#endif
+#ifdef USE_SWITCH
+  DeltaBdiAcknowledgeSwitch *acknowledge_risk_switch_{nullptr};
+#endif
+#endif
 };
 
 }  // namespace esphome::delta_bdi

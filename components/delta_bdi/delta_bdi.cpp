@@ -29,6 +29,10 @@ static constexpr uint32_t FRESH_FOR_MS = 30000;
 static constexpr uint32_t FRESHNESS_INTERVAL_MS = 5000;
 static constexpr uint32_t KEEPALIVE_INTERVAL_MS = 1000;
 static constexpr uint32_t IDENTITY_INTERVAL_MS = 600000;
+#ifdef USE_DELTA_BDI_CAUTION
+static constexpr uint32_t ACKNOWLEDGE_CHECK_MS = 1000;
+static constexpr uint32_t WRITE_TIMEOUT_MS = 3000;
+#endif
 
 // One request per 500 ms tick, which the E4_BDI accepts as of its 2026-11 firmware. WHB status (grid flags) and
 // running mode get fixed slots every 5 s so outages show quickly; while off grid, truck DC voltage and power do too.
@@ -54,11 +58,17 @@ void DeltaBdi::setup() {
     this->identity_pending_ = true;
     this->bms_seen_ = 0;
   });
+#ifdef USE_DELTA_BDI_CAUTION
+  this->set_interval("acknowledge", ACKNOWLEDGE_CHECK_MS, [this]() { this->check_acknowledge_(); });
+#endif
 }
 
 void DeltaBdi::dump_config() {
   ESP_LOGCONFIG(TAG, "Delta BDI:");
   LOG_UPDATE_INTERVAL(this);
+#ifdef USE_DELTA_BDI_CAUTION
+  ESP_LOGCONFIG(TAG, "  Caution controls: compiled in");
+#endif
 #ifdef USE_SENSOR
   LOG_SENSOR("  ", "Grid power", this->grid_power_sensor_);
   LOG_SENSOR("  ", "Load power", this->load_power_sensor_);
@@ -150,6 +160,10 @@ void DeltaBdi::update() {
   uint32_t t = ++this->tick_;
   if (t % FRAMED_PERIOD == FRAMED_SLOT)
     this->framed_due_ = true;
+#ifdef USE_DELTA_BDI_CAUTION
+  if (this->send_write_step_())
+    return;
+#endif
   uint32_t slot = t % SCHEDULE_PERIOD;
   if (slot == SCHEDULE_WHB_SLOT || slot == SCHEDULE_MODE_SLOT) {
     this->send_(read_frame(slot == SCHEDULE_WHB_SLOT ? REG_WHB_STATUS : REG_RUNNING_MODE));
@@ -186,9 +200,19 @@ bool DeltaBdi::send_identity_read_() {
 // With no battery reported, battery registers aren't polled, which leaves the other registers more time. The
 // identity check on each connect and every 10 minutes turns polling back on if a battery appears.
 bool DeltaBdi::send_poll_read_() {
-  for (size_t n = 0; n < POLL_READS_COUNT; n++) {
-    const ReadSpec &r = POLL_READS[this->next_read_];
-    this->next_read_ = (this->next_read_ + 1) % POLL_READS_COUNT;
+#ifdef USE_DELTA_BDI_CAUTION
+  const size_t total = POLL_READS_COUNT + CONTROL_READS_COUNT;
+#else
+  const size_t total = POLL_READS_COUNT;
+#endif
+  for (size_t n = 0; n < total; n++) {
+    size_t i = this->next_read_;
+    this->next_read_ = (this->next_read_ + 1) % total;
+#ifdef USE_DELTA_BDI_CAUTION
+    const ReadSpec &r = i < POLL_READS_COUNT ? POLL_READS[i] : CONTROL_READS[i - POLL_READS_COUNT];
+#else
+    const ReadSpec &r = POLL_READS[i];
+#endif
     if (this->battery_ == Battery::ABSENT && is_battery_register(r.addr))
       continue;
     return this->send_(read_frame(r.addr));
@@ -220,6 +244,13 @@ void DeltaBdi::reset_link_() {
   this->cancel_timeout("open_done");
   this->link_up_ = false;
   this->stale_ = true;
+#ifdef USE_DELTA_BDI_CAUTION
+  if (this->write_state_ != WriteState::IDLE) {
+    this->cancel_timeout("write");
+    ESP_LOGW(TAG, "Link dropped during a write to register %u; check its value after reconnecting", this->write_addr_);
+    this->write_state_ = WriteState::IDLE;
+  }
+#endif
   this->notify_handle_ = 0;
   this->write_handle_ = 0;
   this->reassembler_.reset();
@@ -297,6 +328,9 @@ void DeltaBdi::gattc_event_handler(esp_gattc_cb_event_t event, esp_gatt_if_t gat
 }
 
 void DeltaBdi::handle_reply_(const Reply &reply) {
+#ifdef USE_DELTA_BDI_CAUTION
+  this->handle_write_reply_(reply);
+#endif
   if (reply.kind == ReplyKind::READ || reply.kind == ReplyKind::FRAMED) {
     this->last_good_ms_ = millis();
     if (this->stale_) {
@@ -316,7 +350,7 @@ void DeltaBdi::handle_reply_(const Reply &reply) {
       this->handle_framed_(reply);
       break;
     case ReplyKind::WRITE_ACK:
-      ESP_LOGI(TAG, "Write acknowledged: register %u = %" PRIu32, reply.addr, reply.value);
+      ESP_LOGD(TAG, "Write acknowledged: register %u = %" PRIu32, reply.addr, reply.value);
       break;
     case ReplyKind::EXCEPTION:
       ESP_LOGE(TAG, "Inverter refused function 0x%02X: exception %" PRIu32, reply.fn, reply.value);
@@ -576,6 +610,18 @@ void DeltaBdi::handle_read_(uint16_t addr, uint32_t value) {
     case REG_BMS2_VERSION:
       this->update_battery_(1, value);
       break;
+#ifdef USE_DELTA_BDI_CAUTION
+    case REG_OPERATING_MODE:
+    case REG_BACKUP_RESERVE:
+    case REG_PROTECTION_LIMIT:
+    case REG_EXPORT_LIMIT:
+    case REG_MAX_CHARGE_RATE:
+    case REG_MAX_DISCHARGE_RATE:
+    case REG_SELF_CONSUMPTION_START:
+    case REG_SELF_CONSUMPTION_END:
+      this->publish_control_(addr, value);
+      break;
+#endif
     case REG_WHB_STATUS:
       this->whb_ = value;
       this->have_whb_ = true;
@@ -750,6 +796,161 @@ bool DeltaBdi::is_own_advert(const ble_device_base::ESPBTDevice &device, const c
   }
   return true;
 }
+
+#ifdef USE_DELTA_BDI_CAUTION
+static int control_index(uint16_t addr) {
+  for (size_t i = 0; i < CONTROL_READS_COUNT; i++) {
+    if (CONTROL_READS[i].addr == addr)
+      return int(i);
+  }
+  return -1;
+}
+
+void DeltaBdi::request_write(uint16_t addr, int32_t value) {
+  uint32_t now = millis();
+  WriteGate gate;
+  gate.verified = this->writes_allowed();
+  gate.fresh = this->is_fresh();
+  gate.armed = this->acknowledge_.armed(now);
+  gate.busy = this->write_state_ != WriteState::IDLE;
+  gate.limits_known = this->limits_seen_ == 0x03;
+  gate.backup_reserve = this->backup_reserve_;
+  gate.protection_limit = this->protection_limit_;
+  Refusal refusal = check_write(gate, addr, value);
+  if (refusal != Refusal::NONE) {
+    ESP_LOGW(TAG, "Write refused: register %u = %" PRId32 ": %s", addr, value, refusal_reason(refusal));
+    this->republish_control(addr);
+    return;
+  }
+  this->acknowledge_.consume(now);
+  this->publish_acknowledge_(false);
+  this->write_addr_ = addr;
+  this->write_value_ = value;
+  this->write_state_ = WriteState::QUEUED;
+  ESP_LOGI(TAG, "Writing register %u = %" PRId32, addr, value);
+}
+
+// A write and its read-back go one request at a time. Polling pauses while either waits for its reply.
+bool DeltaBdi::send_write_step_() {
+  switch (this->write_state_) {
+    case WriteState::QUEUED:
+      this->write_state_ = WriteState::AWAIT_ACK;
+      this->set_timeout("write", WRITE_TIMEOUT_MS, [this]() {
+        ESP_LOGW(TAG, "No reply to the write of register %u; reading it back", this->write_addr_);
+        this->write_state_ = WriteState::READBACK;
+      });
+      if (!this->send_(write_frame(this->write_addr_, this->write_value_))) {
+        this->cancel_timeout("write");
+        ESP_LOGW(TAG, "Write of register %u was not sent", this->write_addr_);
+        this->write_state_ = WriteState::IDLE;
+      }
+      return true;
+    case WriteState::READBACK:
+      this->write_state_ = WriteState::AWAIT_READBACK;
+      this->set_timeout("write", WRITE_TIMEOUT_MS, [this]() {
+        ESP_LOGW(TAG, "No read-back of register %u; check its value", this->write_addr_);
+        this->write_state_ = WriteState::IDLE;
+      });
+      this->send_(read_frame(this->write_addr_));
+      return true;
+    case WriteState::AWAIT_ACK:
+    case WriteState::AWAIT_READBACK:
+      return true;
+    default:
+      return false;
+  }
+}
+
+void DeltaBdi::handle_write_reply_(const Reply &reply) {
+  if (this->write_state_ == WriteState::AWAIT_ACK) {
+    if (reply.kind == ReplyKind::WRITE_ACK && reply.addr == this->write_addr_) {
+      this->cancel_timeout("write");
+      this->write_state_ = WriteState::READBACK;
+    } else if (reply.kind == ReplyKind::EXCEPTION) {
+      this->cancel_timeout("write");
+      ESP_LOGE(TAG, "Inverter refused the write of register %u: exception %" PRIu32, this->write_addr_, reply.value);
+      this->write_state_ = WriteState::READBACK;
+    }
+  } else if (this->write_state_ == WriteState::AWAIT_READBACK && reply.kind == ReplyKind::READ &&
+             reply.addr == this->write_addr_) {
+    this->cancel_timeout("write");
+    this->write_state_ = WriteState::IDLE;
+    auto want = static_cast<uint32_t>(this->write_value_);
+    uint32_t got = reply.addr == REG_OPERATING_MODE ? reply.value : reply.value & 0xFFFF;
+    if (got == want) {
+      ESP_LOGI(TAG, "Write confirmed: register %u = %" PRIu32, reply.addr, got);
+    } else {
+      ESP_LOGE(TAG, "Write not confirmed: register %u reads %" PRIu32 ", expected %" PRIu32, reply.addr, got, want);
+    }
+  }
+}
+
+void DeltaBdi::publish_control_(uint16_t addr, uint32_t value) {
+  int index = control_index(addr);
+  if (index < 0)
+    return;
+  this->control_values_[index] = value;
+  this->control_seen_ |= 1u << index;
+  auto s16 = static_cast<int16_t>(value & 0xFFFF);
+  if (addr == REG_BACKUP_RESERVE) {
+    this->backup_reserve_ = s16;
+    this->limits_seen_ |= 0x01;
+  } else if (addr == REG_PROTECTION_LIMIT) {
+    this->protection_limit_ = s16;
+    this->limits_seen_ |= 0x02;
+  }
+#ifdef USE_SELECT
+  if (addr == REG_OPERATING_MODE && this->operating_mode_select_ != nullptr) {
+    const char *name = operating_mode_name(value);
+    this->operating_mode_select_->publish_state(name != nullptr ? name : "Other");
+  }
+#endif
+#ifdef USE_NUMBER
+  for (size_t i = 0; i < this->number_count_; i++) {
+    if (this->numbers_[i]->get_register() == addr)
+      this->numbers_[i]->publish_state(s16);
+  }
+#endif
+#ifdef USE_DATETIME_TIME
+  for (size_t i = 0; i < this->time_count_; i++) {
+    if (this->times_[i]->get_register() == addr)
+      this->times_[i]->publish_time((value >> 8) & 0xFF, value & 0xFF);
+  }
+#endif
+}
+
+void DeltaBdi::republish_control(uint16_t addr) {
+  int index = control_index(addr);
+  if (index >= 0 && (this->control_seen_ & (1u << index)))
+    this->publish_control_(addr, this->control_values_[index]);
+}
+
+void DeltaBdi::set_acknowledge(bool on) {
+  if (on) {
+    this->acknowledge_.arm(millis());
+    ESP_LOGI(TAG, "Acknowledge risk on: one write allowed in the next 60 s");
+  } else {
+    this->acknowledge_.disarm();
+  }
+  this->publish_acknowledge_(on);
+}
+
+void DeltaBdi::check_acknowledge_() {
+  if (this->acknowledge_on_ && !this->acknowledge_.armed(millis())) {
+    ESP_LOGI(TAG, "Acknowledge risk expired");
+    this->acknowledge_.disarm();
+    this->publish_acknowledge_(false);
+  }
+}
+
+void DeltaBdi::publish_acknowledge_(bool on) {
+  this->acknowledge_on_ = on;
+#ifdef USE_SWITCH
+  if (this->acknowledge_risk_switch_ != nullptr)
+    this->acknowledge_risk_switch_->publish_state(on);
+#endif
+}
+#endif
 
 }  // namespace esphome::delta_bdi
 

@@ -274,7 +274,101 @@ static void test_battery_registers() {
   CHECK(!is_battery_register(REG_BMS1_VERSION));
 }
 
+#ifdef USE_DELTA_BDI_CAUTION
+static bool crc_ok(const Frame &f) {
+  return f.len > 2 && crc16_modbus(f.data, f.len - 2) == uint16_t(f.data[f.len - 2] | (f.data[f.len - 1] << 8));
+}
+
+static void test_write_frames() {
+  Frame f = write_frame(REG_EXPORT_LIMIT, 500);
+  CHECK(f.len == 8 && f.data[0] == 0x01 && f.data[1] == 0x06 && f.data[2] == 0xB5 && f.data[3] == 0xD8 &&
+        f.data[4] == 0x01 && f.data[5] == 0xF4 && crc_ok(f));
+  Frame m = write_frame(REG_OPERATING_MODE, 4);
+  CHECK(m.len == 13 && m.data[1] == 0x10 && m.data[2] == 0xB6 && m.data[3] == 0x08 && m.data[5] == 0x02 &&
+        m.data[6] == 0x04 && m.data[7] == 0 && m.data[8] == 0 && m.data[9] == 0 && m.data[10] == 4 && crc_ok(m));
+  Frame t = write_frame(REG_SELF_CONSUMPTION_START, encode_time(16, 30));
+  CHECK(t.len == 8 && t.data[4] == 16 && t.data[5] == 30 && crc_ok(t));
+  CHECK(write_frame(REG_UTILITY_CODE, 1).empty());
+  CHECK(write_frame(REG_D2D_VERSION, 1).empty());
+  CHECK(write_frame(REG_GRID_POWER, 0).empty());
+  Reassembler r;
+  std::vector<uint8_t> echo(f.data, f.data + f.len);
+  Reply ack = r.feed(echo.data(), echo.size());
+  CHECK(ack.kind == ReplyKind::WRITE_ACK && ack.addr == REG_EXPORT_LIMIT && ack.value == 500);
+}
+
+static void test_write_ranges() {
+  CHECK(check_write_value(REG_BACKUP_RESERVE, 0) == Refusal::NONE);
+  CHECK(check_write_value(REG_BACKUP_RESERVE, 100) == Refusal::NONE);
+  CHECK(check_write_value(REG_BACKUP_RESERVE, 101) == Refusal::OUT_OF_RANGE);
+  CHECK(check_write_value(REG_PROTECTION_LIMIT, -1) == Refusal::OUT_OF_RANGE);
+  CHECK(check_write_value(REG_EXPORT_LIMIT, -1) == Refusal::OUT_OF_RANGE);
+  CHECK(check_write_value(REG_EXPORT_LIMIT, 10000) == Refusal::NONE);
+  CHECK(check_write_value(REG_MAX_CHARGE_RATE, 10001) == Refusal::OUT_OF_RANGE);
+  CHECK(check_write_value(REG_MAX_DISCHARGE_RATE, 10001) == Refusal::OUT_OF_RANGE);
+  CHECK(check_write_value(REG_SELF_CONSUMPTION_END, encode_time(23, 59)) == Refusal::NONE);
+  CHECK(check_write_value(REG_SELF_CONSUMPTION_END, encode_time(24, 0)) == Refusal::OUT_OF_RANGE);
+  CHECK(check_write_value(REG_SELF_CONSUMPTION_END, encode_time(9, 60)) == Refusal::OUT_OF_RANGE);
+  CHECK(check_write_value(REG_OPERATING_MODE, 20) == Refusal::NONE);
+  CHECK(check_write_value(REG_OPERATING_MODE, 24) == Refusal::OUT_OF_RANGE);
+  CHECK(check_write_value(REG_OPERATING_MODE, 6) == Refusal::OUT_OF_RANGE);
+  CHECK(check_write_value(REG_UTILITY_CODE, 0) == Refusal::NOT_ON_ALLOWLIST);
+  uint8_t code = 0;
+  CHECK(operating_mode_code("Solar Only Backup", &code) && code == 8);
+  CHECK(!operating_mode_code("Other", &code));
+  CHECK(operating_mode_name(88) == nullptr);
+}
+
+static void test_write_gate() {
+  WriteGate g;
+  CHECK(check_write(g, REG_EXPORT_LIMIT, 0) == Refusal::UNVERIFIED);
+  g.verified = true;
+  CHECK(check_write(g, REG_EXPORT_LIMIT, 0) == Refusal::STALE);
+  g.fresh = true;
+  CHECK(check_write(g, REG_EXPORT_LIMIT, 0) == Refusal::NOT_ARMED);
+  g.armed = true;
+  CHECK(check_write(g, REG_EXPORT_LIMIT, 0) == Refusal::NONE);
+  CHECK(check_write(g, REG_EXPORT_LIMIT, 20000) == Refusal::OUT_OF_RANGE);
+  g.busy = true;
+  CHECK(check_write(g, REG_EXPORT_LIMIT, 0) == Refusal::BUSY);
+  g.busy = false;
+  CHECK(check_write(g, REG_BACKUP_RESERVE, 30) == Refusal::LIMITS_UNKNOWN);
+  g.limits_known = true;
+  g.backup_reserve = 35;
+  g.protection_limit = 15;
+  CHECK(check_write(g, REG_PROTECTION_LIMIT, 35) == Refusal::NONE);
+  CHECK(check_write(g, REG_PROTECTION_LIMIT, 36) == Refusal::PROTECTION_ABOVE_RESERVE);
+  CHECK(check_write(g, REG_BACKUP_RESERVE, 15) == Refusal::NONE);
+  CHECK(check_write(g, REG_BACKUP_RESERVE, 14) == Refusal::PROTECTION_ABOVE_RESERVE);
+  CHECK(std::strcmp(refusal_reason(Refusal::NOT_ARMED), "Acknowledge risk is not on") == 0);
+}
+
+static void test_acknowledge() {
+  Acknowledge a;
+  CHECK(!a.armed(0));
+  a.arm(1000);
+  CHECK(a.armed(1000) && a.armed(60999));
+  CHECK(!a.armed(61000));
+  CHECK(!a.consume(61000));
+  a.arm(5000);
+  CHECK(a.consume(5001));
+  CHECK(!a.armed(5002) && !a.consume(5002));
+  a.arm(0xFFFFF000u);
+  CHECK(a.armed(0x00000100u));
+  a.disarm();
+  CHECK(!a.armed(0x00000100u));
+  CHECK(find_read(REG_OPERATING_MODE) != nullptr && find_read(REG_OPERATING_MODE)->count == 2);
+  CHECK(find_read(REG_BACKUP_RESERVE) != nullptr);
+}
+#endif
+
 int main() {
+#ifdef USE_DELTA_BDI_CAUTION
+  test_write_frames();
+  test_write_ranges();
+  test_write_gate();
+  test_acknowledge();
+#endif
   test_identity_allowlist();
   test_identity_decoders();
   test_fingerprint();

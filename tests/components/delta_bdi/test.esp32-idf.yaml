@@ -21,6 +21,7 @@ ble_client:
 
 delta_bdi:
   ble_client_id: inverter
+  caution_controls: true
 
 sensor:
   - platform: delta_bdi
@@ -144,3 +145,33 @@ text_sensor:
       name: Fingerprint
     discovered:
       name: Discovered
+
+number:
+  - platform: delta_bdi
+    backup_reserve:
+      name: Backup reserve
+    protection_limit:
+      name: Protection limit
+    export_limit:
+      name: Export limit
+    max_charge_rate:
+      name: Max charge rate
+    max_discharge_rate:
+      name: Max discharge rate
+
+select:
+  - platform: delta_bdi
+    operating_mode:
+      name: Operating mode
+
+datetime:
+  - platform: delta_bdi
+    self_consumption_start:
+      name: Self-consumption start
+    self_consumption_end:
+      name: Self-consumption end
+
+switch:
+  - platform: delta_bdi
+    acknowledge_risk:
+      name: Acknowledge risk

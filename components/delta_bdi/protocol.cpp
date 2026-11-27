@@ -45,6 +45,15 @@ const ReadSpec IDENTITY_READS[] = {
 };
 const size_t IDENTITY_READS_COUNT = sizeof(IDENTITY_READS) / sizeof(IDENTITY_READS[0]);
 
+#ifdef USE_DELTA_BDI_CAUTION
+const ReadSpec CONTROL_READS[] = {
+    {REG_OPERATING_MODE, 2},         {REG_BACKUP_RESERVE, 1},       {REG_PROTECTION_LIMIT, 1},
+    {REG_EXPORT_LIMIT, 1},           {REG_MAX_CHARGE_RATE, 1},      {REG_MAX_DISCHARGE_RATE, 1},
+    {REG_SELF_CONSUMPTION_START, 1}, {REG_SELF_CONSUMPTION_END, 1},
+};
+const size_t CONTROL_READS_COUNT = sizeof(CONTROL_READS) / sizeof(CONTROL_READS[0]);
+#endif
+
 const FramedSpec FRAMED_IDENTITY_READS[] = {
     FRAMED_SYSTEM_VERSION,
     FRAMED_POWER_VERSION,
@@ -97,6 +106,12 @@ const ReadSpec *find_read(uint16_t addr) {
     if (r.addr == addr)
       return &r;
   }
+#ifdef USE_DELTA_BDI_CAUTION
+  for (const auto &r : CONTROL_READS) {
+    if (r.addr == addr)
+      return &r;
+  }
+#endif
   return nullptr;
 }
 
@@ -484,5 +499,146 @@ bool is_known_fingerprint(const char *fingerprint) {
   }
   return false;
 }
+
+#ifdef USE_DELTA_BDI_CAUTION
+// The modes the app can set. TOU Scheduler (24, 25, 88) is left out: it runs on schedule tables the Caution tier
+// doesn't write.
+const OperatingMode OPERATING_MODES[] = {
+    {2, "Self-Consumption"},
+    {4, "Charge Excess Solar"},
+    {8, "Solar Only Backup"},
+    {16, "Discharge TOU"},
+    {32, "Discharge Limit"},
+    {20, "Charge Excess Solar + Discharge TOU"},
+    {36, "Charge Excess Solar + Discharge Limit"},
+    {40, "Solar Only Backup + Discharge Limit"},
+};
+const size_t OPERATING_MODES_COUNT = sizeof(OPERATING_MODES) / sizeof(OPERATING_MODES[0]);
+
+const char *operating_mode_name(uint32_t code) {
+  for (const auto &m : OPERATING_MODES) {
+    if (m.code == code)
+      return m.name;
+  }
+  return nullptr;
+}
+
+bool operating_mode_code(const char *name, uint8_t *code) {
+  for (const auto &m : OPERATING_MODES) {
+    if (std::strcmp(m.name, name) == 0) {
+      *code = m.code;
+      return true;
+    }
+  }
+  return false;
+}
+
+const char *refusal_reason(Refusal refusal) {
+  switch (refusal) {
+    case Refusal::NONE:
+      return "allowed";
+    case Refusal::NOT_ON_ALLOWLIST:
+      return "register is not on the write allowlist";
+    case Refusal::OUT_OF_RANGE:
+      return "value is out of range";
+    case Refusal::UNVERIFIED:
+      return "inverter fingerprint is not verified";
+    case Refusal::STALE:
+      return "inverter data is stale";
+    case Refusal::NOT_ARMED:
+      return "Acknowledge risk is not on";
+    case Refusal::BUSY:
+      return "another write is in progress";
+    case Refusal::LIMITS_UNKNOWN:
+      return "backup reserve and protection limit have not been read yet";
+    case Refusal::PROTECTION_ABOVE_RESERVE:
+      return "protection limit would be above backup reserve";
+    default:
+      return "refused";
+  }
+}
+
+uint16_t encode_time(uint8_t hour, uint8_t minute) { return uint16_t(hour) << 8 | minute; }
+
+static bool valid_time(int32_t value) { return value >= 0 && (value >> 8) < 24 && (value & 0xFF) < 60; }
+
+// 10 kW is the factory max charge and discharge rate. Nothing higher is allowed until the inverter's real limits are
+// known.
+static constexpr int32_t MAX_POWER_W = 10000;
+
+Refusal check_write_value(uint16_t addr, int32_t value) {
+  switch (addr) {
+    case REG_OPERATING_MODE:
+      return operating_mode_name(value) != nullptr ? Refusal::NONE : Refusal::OUT_OF_RANGE;
+    case REG_BACKUP_RESERVE:
+    case REG_PROTECTION_LIMIT:
+      return value >= 0 && value <= 100 ? Refusal::NONE : Refusal::OUT_OF_RANGE;
+    case REG_EXPORT_LIMIT:
+    case REG_MAX_CHARGE_RATE:
+    case REG_MAX_DISCHARGE_RATE:
+      return value >= 0 && value <= MAX_POWER_W ? Refusal::NONE : Refusal::OUT_OF_RANGE;
+    case REG_SELF_CONSUMPTION_START:
+    case REG_SELF_CONSUMPTION_END:
+      return valid_time(value) ? Refusal::NONE : Refusal::OUT_OF_RANGE;
+    default:
+      return Refusal::NOT_ON_ALLOWLIST;
+  }
+}
+
+// Every condition a write must pass. Backup reserve and protection limit are also checked against each other:
+// protection may not go above reserve.
+Refusal check_write(const WriteGate &gate, uint16_t addr, int32_t value) {
+  Refusal r = check_write_value(addr, value);
+  if (r != Refusal::NONE)
+    return r;
+  if (!gate.verified)
+    return Refusal::UNVERIFIED;
+  if (!gate.fresh)
+    return Refusal::STALE;
+  if (!gate.armed)
+    return Refusal::NOT_ARMED;
+  if (gate.busy)
+    return Refusal::BUSY;
+  if (addr == REG_BACKUP_RESERVE || addr == REG_PROTECTION_LIMIT) {
+    if (!gate.limits_known)
+      return Refusal::LIMITS_UNKNOWN;
+    int32_t reserve = addr == REG_BACKUP_RESERVE ? value : gate.backup_reserve;
+    int32_t protection = addr == REG_PROTECTION_LIMIT ? value : gate.protection_limit;
+    if (protection > reserve)
+      return Refusal::PROTECTION_ABOVE_RESERVE;
+  }
+  return Refusal::NONE;
+}
+
+static constexpr uint8_t FN_WRITE_BYTES_PER_REG = 2;
+
+Frame write_frame(uint16_t addr, int32_t value) {
+  Frame f;
+  if (check_write_value(addr, value) != Refusal::NONE)
+    return f;
+  auto v = static_cast<uint32_t>(value);
+  push(f, MODBUS_ADDR);
+  if (addr == REG_OPERATING_MODE) {
+    push(f, FN_WRITE_MULTI);
+    push(f, addr >> 8);
+    push(f, addr & 0xFF);
+    push(f, 0x00);
+    push(f, 0x02);
+    push(f, 2 * FN_WRITE_BYTES_PER_REG);
+    push(f, v >> 24);
+    push(f, (v >> 16) & 0xFF);
+    push(f, (v >> 8) & 0xFF);
+    push(f, v & 0xFF);
+  } else {
+    push(f, FN_WRITE_SINGLE);
+    push(f, addr >> 8);
+    push(f, addr & 0xFF);
+    push(f, (v >> 8) & 0xFF);
+    push(f, v & 0xFF);
+  }
+  push_modbus_crc(f);
+  return f;
+}
+#endif
 
 }  // namespace esphome::delta_bdi

@@ -274,6 +274,13 @@ void DeltaBdi::reset_link_() {
     this->publish_dark_start_down_();
   } else if (this->write_state_ != WriteState::IDLE) {
     this->cancel_timeout("write");
+#ifdef USE_DELTA_BDI_DANGER
+    if (this->write_action_ != nullptr) {
+      ESP_LOGE(TAG, "Link dropped during Danger action '%s' at step %u of %u", this->write_action_->label,
+               this->write_step_ + 1, this->write_action_->step_count);
+      this->write_action_ = nullptr;
+    }
+#endif
     ESP_LOGW(TAG, "Link dropped during a write to register %u; check its value after reconnecting", this->write_addr_);
     this->publish_status_("Link dropped during %s; check its value after reconnecting",
                           control_name(this->write_addr_));
@@ -488,6 +495,9 @@ void DeltaBdi::observe_unidentified_(size_t index, uint16_t addr, uint32_t value
 }
 
 void DeltaBdi::handle_read_(uint16_t addr, uint32_t value) {
+#ifdef USE_DELTA_BDI_DANGER
+  this->watch_value_(addr, value);
+#endif
   auto s16 = static_cast<int16_t>(value & 0xFFFF);
   switch (addr) {
 #ifdef USE_SENSOR
@@ -656,16 +666,7 @@ void DeltaBdi::handle_read_(uint16_t addr, uint32_t value) {
       this->publish_control_(addr, value);
       break;
 #endif
-#ifdef USE_DELTA_BDI_DANGER
-    case REG_ZERO_EXPORT:
-      for (size_t i = 0; i < DANGER_READS_COUNT; i++) {
-        if (DANGER_READS[i].addr == addr) {
-          this->danger_values_[i] = value;
-          this->danger_seen_ |= 1u << i;
-        }
-      }
-      break;
-#endif
+
     case REG_WHB_STATUS:
       this->whb_ = value;
       this->have_whb_ = true;
@@ -857,9 +858,6 @@ void DeltaBdi::request_write(uint16_t addr, int32_t value) {
   gate.fresh = this->is_fresh();
   gate.armed = this->acknowledge_.armed(now);
   gate.busy = this->write_state_ != WriteState::IDLE;
-  gate.limits_known = this->limits_seen_ == 0x03;
-  gate.backup_reserve = this->backup_reserve_;
-  gate.protection_limit = this->protection_limit_;
   uint32_t ems = 0;
   gate.ems_known = this->control_value_(REG_EMS_ENABLE, &ems);
   gate.ems_enabled = ems == 1;
@@ -890,13 +888,6 @@ void DeltaBdi::publish_control_(uint16_t addr, uint32_t value) {
   this->control_values_[index] = value;
   this->control_seen_ |= 1u << index;
   auto s16 = static_cast<int16_t>(value & 0xFFFF);
-  if (addr == REG_BACKUP_RESERVE) {
-    this->backup_reserve_ = s16;
-    this->limits_seen_ |= 0x01;
-  } else if (addr == REG_PROTECTION_LIMIT) {
-    this->protection_limit_ = s16;
-    this->limits_seen_ |= 0x02;
-  }
 #ifdef USE_SELECT
   if (addr == REG_OPERATING_MODE && this->operating_mode_select_ != nullptr) {
     const char *name = operating_mode_name(value);
@@ -992,6 +983,9 @@ void DeltaBdi::publish_acknowledge_(bool on) {
 
 #ifdef USE_DELTA_BDI_WRITES
 void DeltaBdi::queue_write_(const Frame &frame, uint16_t addr, int32_t value, bool danger) {
+#ifdef USE_DELTA_BDI_DANGER
+  this->write_action_ = nullptr;
+#endif
   this->write_frame_buf_ = frame;
   this->write_addr_ = addr;
   this->write_value_ = value;
@@ -1063,6 +1057,12 @@ bool DeltaBdi::send_write_step_() {
     case WriteState::QUEUED:
       this->write_state_ = WriteState::AWAIT_ACK;
       this->set_timeout("write", WRITE_TIMEOUT_MS, [this]() {
+#ifdef USE_DELTA_BDI_DANGER
+        if (this->write_action_ != nullptr) {
+          this->abort_danger_("no reply");
+          return;
+        }
+#endif
         if (this->write_addr_ == REG_DS_SHUTDOWN) {
           ESP_LOGI(TAG, "No reply to the Dark Start Battery shutdown; expected if the inverter is powering down");
           this->write_state_ = WriteState::IDLE;
@@ -1082,6 +1082,9 @@ bool DeltaBdi::send_write_step_() {
     case WriteState::READBACK:
       this->write_state_ = WriteState::AWAIT_READBACK;
       this->set_timeout("write", WRITE_TIMEOUT_MS, [this]() {
+#ifdef USE_DELTA_BDI_DANGER
+        this->write_action_ = nullptr;
+#endif
         ESP_LOGW(TAG, "No read-back of register %u; check its value", this->write_addr_);
         this->publish_status_("No read-back: %s; check its value", control_name(this->write_addr_));
         this->write_state_ = WriteState::IDLE;
@@ -1097,6 +1100,24 @@ bool DeltaBdi::send_write_step_() {
 }
 
 void DeltaBdi::handle_write_reply_(const Reply &reply) {
+#ifdef USE_DELTA_BDI_DANGER
+  if (this->write_state_ == WriteState::AWAIT_ACK && this->write_action_ != nullptr) {
+    const DangerStep &step = this->write_action_->steps[this->write_step_];
+    if (step_acknowledged(step, reply)) {
+      this->cancel_timeout("write");
+      if (++this->write_step_ < this->write_action_->step_count) {
+        this->write_frame_buf_ = danger_step_frame(*this->write_action_, this->write_step_);
+        this->write_state_ = WriteState::QUEUED;
+      } else {
+        this->write_state_ = WriteState::READBACK;
+      }
+    } else if (step_rejected(step, reply)) {
+      this->cancel_timeout("write");
+      this->abort_danger_("the inverter refused it");
+    }
+    return;
+  }
+#endif
   if (this->write_state_ == WriteState::AWAIT_ACK) {
     if (reply.kind == ReplyKind::WRITE_ACK && reply.addr == this->write_addr_) {
       this->cancel_timeout("write");
@@ -1118,18 +1139,35 @@ void DeltaBdi::handle_write_reply_(const Reply &reply) {
              reply.addr == this->write_addr_) {
     this->cancel_timeout("write");
     this->write_state_ = WriteState::IDLE;
-    auto want = static_cast<uint32_t>(this->write_value_);
-    uint32_t got = reply.addr == REG_OPERATING_MODE ? reply.value : reply.value & 0xFFFF;
-    if (got == want && this->write_is_danger_) {
-      ESP_LOGW(TAG, "Danger write confirmed: register %u = %" PRIu32, reply.addr, got);
-      this->publish_status_("Confirmed: %s = %" PRIu32, control_name(reply.addr), got);
-    } else if (got == want) {
-      ESP_LOGI(TAG, "Write confirmed: register %u = %" PRIu32, reply.addr, got);
-      this->publish_status_("Confirmed: %s = %" PRIu32, control_name(reply.addr), got);
+    bool wide = reply.addr == REG_OPERATING_MODE;
+    uint32_t want =
+        wide ? static_cast<uint32_t>(this->write_value_) : static_cast<uint32_t>(this->write_value_) & 0xFFFF;
+    uint32_t got = wide ? reply.value : reply.value & 0xFFFF;
+#ifdef USE_DELTA_BDI_DANGER
+    const DangerAction *action = this->write_action_;
+    this->write_action_ = nullptr;
+    if (action != nullptr) {
+      if (got == want) {
+        ESP_LOGW(TAG, "Danger action '%s' confirmed: register %u = %" PRIu32, action->label, reply.addr, got);
+        this->publish_status_("Confirmed: %s", action->label);
+      } else {
+        ESP_LOGE(TAG, "Danger action '%s' not confirmed: register %u reads %" PRIu32 ", expected %" PRIu32,
+                 action->label, reply.addr, got, want);
+        this->publish_status_("Not confirmed: %s (reads %" PRIu32 ", expected %" PRIu32 ")", action->label, got, want);
+      }
+      return;
+    }
+#endif
+    auto shown_got = wide ? static_cast<int32_t>(got) : static_cast<int16_t>(got);
+    auto shown_want = wide ? static_cast<int32_t>(want) : static_cast<int16_t>(want);
+    if (got == want) {
+      ESP_LOGI(TAG, "Write confirmed: register %u = %" PRId32, reply.addr, shown_got);
+      this->publish_status_("Confirmed: %s = %" PRId32, control_name(reply.addr), shown_got);
     } else {
-      ESP_LOGE(TAG, "Write not confirmed: register %u reads %" PRIu32 ", expected %" PRIu32, reply.addr, got, want);
-      this->publish_status_("Not confirmed: %s reads %" PRIu32 ", expected %" PRIu32, control_name(reply.addr), got,
-                            want);
+      ESP_LOGE(TAG, "Write not confirmed: register %u reads %" PRId32 ", expected %" PRId32, reply.addr, shown_got,
+               shown_want);
+      this->publish_status_("Not confirmed: %s reads %" PRId32 ", expected %" PRId32, control_name(reply.addr),
+                            shown_got, shown_want);
     }
   }
 }
@@ -1223,14 +1261,62 @@ void DeltaBdi::danger_confirm(const std::string &typed) {
     return;
   }
   char before[12] = "unknown";
-  for (size_t i = 0; i < DANGER_READS_COUNT; i++) {
-    if (DANGER_READS[i].addr == action->addr && (this->danger_seen_ & (1u << i)))
-      std::snprintf(before, sizeof(before), "%" PRIu32, this->danger_values_[i]);
-  }
-  ESP_LOGW(TAG, "Danger write '%s': register %u from %s to %u", action->label, action->addr, before, action->value);
+  uint32_t current = 0;
+  if (this->watched_value_(action->check_addr, &current))
+    std::snprintf(before, sizeof(before), "%" PRIu32, current);
+  ESP_LOGW(TAG, "Danger action '%s': %u step(s); register %u from %s to %u", action->label, action->step_count,
+           action->check_addr, before, action->check_value);
   this->publish_status_("Writing: %s", action->label);
-  this->queue_write_(danger_frame(*action), action->addr, action->value, true);
+  this->queue_danger_(action);
   this->end_danger_("Sent: see the log for the read-back");
+}
+
+void DeltaBdi::queue_danger_(const DangerAction *action) {
+  this->write_action_ = action;
+  this->write_step_ = 0;
+  this->write_frame_buf_ = danger_step_frame(*action, 0);
+  this->write_addr_ = action->check_addr;
+  this->write_value_ = action->check_value;
+  this->write_is_danger_ = true;
+  this->write_state_ = WriteState::QUEUED;
+}
+
+// A Danger action with several steps stops at the first one that's refused or gets no reply. The check register is
+// then read back, so the log and Control status show where it was left.
+void DeltaBdi::abort_danger_(const char *reason) {
+  const DangerAction *action = this->write_action_;
+  ESP_LOGE(TAG, "Danger action '%s' stopped at step %u of %u: %s; reading register %u back", action->label,
+           this->write_step_ + 1, action->step_count, reason, action->check_addr);
+  this->publish_status_("Stopped: %s at step %u of %u (%s); check it", action->label, this->write_step_ + 1,
+                        action->step_count, reason);
+  this->write_action_ = nullptr;
+  this->write_state_ = WriteState::READBACK;
+}
+
+void DeltaBdi::watch_value_(uint16_t addr, uint32_t value) {
+  for (size_t i = 0; i < this->watched_count_; i++) {
+    if (this->watched_[i].addr == addr) {
+      this->watched_[i].value = value;
+      return;
+    }
+  }
+  for (size_t i = 0; i < DANGER_ACTIONS_COUNT; i++) {
+    if (DANGER_ACTIONS[i].check_addr == addr &&
+        this->watched_count_ < sizeof(this->watched_) / sizeof(this->watched_[0])) {
+      this->watched_[this->watched_count_++] = {addr, value};
+      return;
+    }
+  }
+}
+
+bool DeltaBdi::watched_value_(uint16_t addr, uint32_t *value) const {
+  for (size_t i = 0; i < this->watched_count_; i++) {
+    if (this->watched_[i].addr == addr) {
+      *value = this->watched_[i].value;
+      return true;
+    }
+  }
+  return false;
 }
 #endif
 

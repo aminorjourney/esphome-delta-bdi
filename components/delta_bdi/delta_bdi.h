@@ -202,6 +202,10 @@ class DeltaBdi : public ble_client::BLEClientNode, public DeltaBdiListener, publ
 #endif
 #ifdef USE_DELTA_BDI_DANGER
   void end_danger_(const char *prompt);
+  void queue_danger_(const DangerAction *action);
+  void abort_danger_(const char *reason);
+  void watch_value_(uint16_t addr, uint32_t value);
+  bool watched_value_(uint16_t addr, uint32_t *value) const;
   void publish_danger_prompt_(const char *prompt);
 #endif
   bool send_poll_read_();
@@ -252,6 +256,10 @@ class DeltaBdi : public ble_client::BLEClientNode, public DeltaBdiListener, publ
   uint16_t write_addr_{0};
   int32_t write_value_{0};
   bool write_is_danger_{false};
+#ifdef USE_DELTA_BDI_DANGER
+  const DangerAction *write_action_{nullptr};
+  uint8_t write_step_{0};
+#endif
   bool dark_start_reported_{false};
 #ifdef USE_TIME
   time::RealTimeClock *clock_{nullptr};
@@ -259,8 +267,12 @@ class DeltaBdi : public ble_client::BLEClientNode, public DeltaBdiListener, publ
 #endif
 #ifdef USE_DELTA_BDI_DANGER
   DangerChallenge challenge_;
-  uint32_t danger_values_[4]{};
-  uint8_t danger_seen_{0};
+  struct WatchedValue {
+    uint16_t addr;
+    uint32_t value;
+  };
+  WatchedValue watched_[4]{};
+  size_t watched_count_{0};
 #ifdef USE_SELECT
   DeltaBdiDangerSelect *danger_action_select_{nullptr};
 #endif
@@ -271,9 +283,6 @@ class DeltaBdi : public ble_client::BLEClientNode, public DeltaBdiListener, publ
 #ifdef USE_DELTA_BDI_CAUTION
   Acknowledge acknowledge_;
   bool acknowledge_on_{false};
-  int32_t backup_reserve_{0};
-  int32_t protection_limit_{0};
-  uint8_t limits_seen_{0};
   uint32_t control_values_[16]{};
   uint16_t control_seen_{0};
 #ifdef USE_NUMBER

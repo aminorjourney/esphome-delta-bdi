@@ -300,14 +300,15 @@ static void test_write_frames() {
 }
 
 static void test_write_ranges() {
-  CHECK(check_write_value(REG_BACKUP_RESERVE, 0) == Refusal::NONE);
-  CHECK(check_write_value(REG_BACKUP_RESERVE, 100) == Refusal::NONE);
-  CHECK(check_write_value(REG_BACKUP_RESERVE, 101) == Refusal::OUT_OF_RANGE);
-  CHECK(check_write_value(REG_PROTECTION_LIMIT, -1) == Refusal::OUT_OF_RANGE);
-  CHECK(check_write_value(REG_EXPORT_LIMIT, -1) == Refusal::OUT_OF_RANGE);
-  CHECK(check_write_value(REG_EXPORT_LIMIT, 10000) == Refusal::NONE);
-  CHECK(check_write_value(REG_MAX_CHARGE_RATE, 10001) == Refusal::OUT_OF_RANGE);
-  CHECK(check_write_value(REG_MAX_DISCHARGE_RATE, 10001) == Refusal::OUT_OF_RANGE);
+  for (uint16_t reg :
+       {REG_BACKUP_RESERVE, REG_PROTECTION_LIMIT, REG_EXPORT_LIMIT, REG_MAX_CHARGE_RATE, REG_MAX_DISCHARGE_RATE}) {
+    CHECK(check_write_value(reg, -32768) == Refusal::NONE);
+    CHECK(check_write_value(reg, 32767) == Refusal::NONE);
+    CHECK(check_write_value(reg, -32769) == Refusal::OUT_OF_RANGE);
+    CHECK(check_write_value(reg, 32768) == Refusal::OUT_OF_RANGE);
+  }
+  Frame neg = write_frame(REG_EXPORT_LIMIT, -500);
+  CHECK(neg.len == 8 && neg.data[4] == 0xFE && neg.data[5] == 0x0C);
   CHECK(check_write_value(REG_SELF_CONSUMPTION_END, encode_time(23, 59)) == Refusal::NONE);
   CHECK(check_write_value(REG_SELF_CONSUMPTION_END, encode_time(24, 0)) == Refusal::OUT_OF_RANGE);
   CHECK(check_write_value(REG_SELF_CONSUMPTION_END, encode_time(9, 60)) == Refusal::OUT_OF_RANGE);
@@ -330,18 +331,12 @@ static void test_write_gate() {
   CHECK(check_write(g, REG_EXPORT_LIMIT, 0) == Refusal::NOT_ARMED);
   g.armed = true;
   CHECK(check_write(g, REG_EXPORT_LIMIT, 0) == Refusal::NONE);
-  CHECK(check_write(g, REG_EXPORT_LIMIT, 20000) == Refusal::OUT_OF_RANGE);
+  CHECK(check_write(g, REG_EXPORT_LIMIT, 40000) == Refusal::OUT_OF_RANGE);
   g.busy = true;
   CHECK(check_write(g, REG_EXPORT_LIMIT, 0) == Refusal::BUSY);
   g.busy = false;
-  CHECK(check_write(g, REG_BACKUP_RESERVE, 30) == Refusal::LIMITS_UNKNOWN);
-  g.limits_known = true;
-  g.backup_reserve = 35;
-  g.protection_limit = 15;
-  CHECK(check_write(g, REG_PROTECTION_LIMIT, 35) == Refusal::NONE);
-  CHECK(check_write(g, REG_PROTECTION_LIMIT, 36) == Refusal::PROTECTION_ABOVE_RESERVE);
-  CHECK(check_write(g, REG_BACKUP_RESERVE, 15) == Refusal::NONE);
-  CHECK(check_write(g, REG_BACKUP_RESERVE, 14) == Refusal::PROTECTION_ABOVE_RESERVE);
+  CHECK(check_write(g, REG_BACKUP_RESERVE, 30) == Refusal::NONE);
+  CHECK(check_write(g, REG_PROTECTION_LIMIT, 90) == Refusal::NONE);
   CHECK(std::strcmp(refusal_reason(Refusal::NOT_ARMED), "Acknowledge risk is not on") == 0);
 }
 
@@ -414,17 +409,64 @@ static void test_acknowledge() {
 static void test_danger_actions() {
   const DangerAction *on = find_danger_action("Enable zero export");
   const DangerAction *off = find_danger_action("Disable zero export");
-  CHECK(on != nullptr && off != nullptr && on->addr == REG_ZERO_EXPORT && on->value == 1 && off->value == 0);
+  CHECK(on != nullptr && off != nullptr && on->step_count == 1 && on->check_addr == REG_ZERO_EXPORT &&
+        on->check_value == 1 && off->check_value == 0);
   CHECK(find_danger_action("None") == nullptr);
-  Frame f = danger_frame(*on);
+  Frame f = danger_step_frame(*on, 0);
   CHECK(f.len == 8 && f.data[0] == 0x01 && f.data[1] == 0x06 && f.data[2] == 0x9E && f.data[3] == 0x1E &&
         f.data[4] == 0x00 && f.data[5] == 0x01 && crc16_modbus(f.data, 6) == uint16_t(f.data[6] | (f.data[7] << 8)));
-  DangerAction forged{"Enable zero export", "X", REG_UTILITY_CODE, 1};
-  CHECK(danger_frame(forged).empty());
+  CHECK(danger_step_frame(*on, 1).empty());
+  DangerAction forged = *on;
+  CHECK(danger_step_frame(forged, 0).empty());
 #ifdef USE_DELTA_BDI_CAUTION
   CHECK(write_frame(REG_ZERO_EXPORT, 1).empty());
+  CHECK(write_frame(REG_UTILITY_CODE, 1).empty());
+  CHECK(write_frame(REG_EMS_SET, 0).empty());
 #endif
   CHECK(find_read(REG_ZERO_EXPORT) != nullptr && find_read(REG_ZERO_EXPORT)->count == 1);
+  CHECK(find_read(REG_EMS_ENABLE) != nullptr);
+
+  const DangerAction *uc = find_danger_action("Set utility code: IEEE 1547-2018");
+  CHECK(uc != nullptr && std::strcmp(uc->phrase, "UTILITY CODE 10") == 0 && uc->step_count == 2 &&
+        uc->check_addr == REG_UTILITY_CODE && uc->check_value == 10);
+  Frame w = danger_step_frame(*uc, 0);
+  CHECK(w.len == 8 && w.data[1] == 0x06 && w.data[2] == 0xC3 && w.data[3] == 0x70 && w.data[5] == 10);
+  Frame save = danger_step_frame(*uc, 1);
+  CHECK(save.len == 10 && save.data[0] == 0x02 && save.data[1] == 0x05 && save.data[2] == 0x01 &&
+        save.data[3] == 0x03 && save.data[4] == 120 && save.data[5] == 0x89 && save.data[6] == 207 &&
+        save.data[9] == 0x03 && crc16_framed(save.data + 1, 6) == uint16_t(save.data[7] | (save.data[8] << 8)));
+  CHECK(find_danger_action("Set utility code: IEEE 1547a") != nullptr);
+  CHECK(find_danger_action("Set utility code: Kauai")->check_value == 9);
+  size_t codes = 0;
+  for (size_t i = 0; i < DANGER_ACTIONS_COUNT; i++) {
+    if (DANGER_ACTIONS[i].check_addr == REG_UTILITY_CODE) {
+      codes++;
+      CHECK(utility_code_name(DANGER_ACTIONS[i].check_value) != nullptr);
+    }
+  }
+  CHECK(codes == 19);
+
+  Reassembler r;
+  Reply ack = r.feed(w.data, w.len);
+  CHECK(step_acknowledged(uc->steps[0], ack) && !step_rejected(uc->steps[0], ack));
+  std::vector<uint8_t> save_ack = framed_reply(0x06, 120, 0x89, {207});
+  Reply sa = r.feed(save_ack.data(), save_ack.size());
+  CHECK(step_acknowledged(uc->steps[1], sa));
+  std::vector<uint8_t> save_nak = framed_reply(0x15, 120, 0x89, {});
+  Reply sn = r.feed(save_nak.data(), save_nak.size());
+  CHECK(!step_acknowledged(uc->steps[1], sn) && step_rejected(uc->steps[1], sn));
+  CHECK(!step_acknowledged(uc->steps[0], sa));
+
+  const DangerAction *ems = find_danger_action("Disable EMS");
+  CHECK(ems != nullptr && ems->step_count == 2 && ems->steps[0].addr == REG_EMS_SET && ems->steps[0].value == 0 &&
+        ems->steps[1].addr == REG_SAVE_SYSTEM && ems->steps[1].value == 1 && ems->check_addr == REG_EMS_ENABLE &&
+        ems->check_value == 0);
+  for (size_t i = 0; i < DANGER_ACTIONS_COUNT; i++) {
+    for (size_t k = 0; k < DANGER_ACTIONS[i].step_count; k++) {
+      const DangerStep &st = DANGER_ACTIONS[i].steps[k];
+      CHECK(!(st.kind == StepKind::MODBUS && st.addr == REG_EMS_SET && st.value != 0));
+    }
+  }
 }
 
 static void test_danger_gate() {

@@ -45,8 +45,8 @@ def _schema(unit: str, device_class: str, icon: str) -> cv.Schema:
 NUMBERS = {
     "backup_reserve": (
         46554,
-        0,
-        100,
+        -32768,
+        32767,
         1,
         UNIT_PERCENT,
         DEVICE_CLASS_BATTERY,
@@ -54,8 +54,8 @@ NUMBERS = {
     ),
     "protection_limit": (
         46606,
-        0,
-        100,
+        -32768,
+        32767,
         1,
         UNIT_PERCENT,
         DEVICE_CLASS_BATTERY,
@@ -63,8 +63,8 @@ NUMBERS = {
     ),
     "export_limit": (
         46552,
-        0,
-        10000,
+        -32768,
+        32767,
         1,
         UNIT_WATT,
         DEVICE_CLASS_POWER,
@@ -72,8 +72,8 @@ NUMBERS = {
     ),
     "max_charge_rate": (
         46555,
-        0,
-        10000,
+        -32768,
+        32767,
         1,
         UNIT_WATT,
         DEVICE_CLASS_POWER,
@@ -81,8 +81,8 @@ NUMBERS = {
     ),
     "max_discharge_rate": (
         46556,
-        0,
-        10000,
+        -32768,
+        32767,
         1,
         UNIT_WATT,
         DEVICE_CLASS_POWER,

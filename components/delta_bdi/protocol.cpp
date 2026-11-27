@@ -18,6 +18,7 @@ static constexpr uint8_t ACK = 0x06;
 static constexpr uint8_t NAK = 0x15;
 static constexpr uint8_t ETX = 0x03;
 static constexpr uint8_t FRAMED_ADDR = 0x01;
+static constexpr uint8_t FRAMED_WRITE_FLAG = 0x80;
 
 // Read allowlist: the registers Delta's M Professional app or Delta's cloud reads, with the same counts.
 // Add a register only if one of them reads it; read_frame() refuses anything not listed.
@@ -48,6 +49,9 @@ const size_t IDENTITY_READS_COUNT = sizeof(IDENTITY_READS) / sizeof(IDENTITY_REA
 #ifdef USE_DELTA_BDI_DANGER
 const ReadSpec DANGER_READS[] = {
     {REG_ZERO_EXPORT, 1},
+#ifndef USE_DELTA_BDI_CAUTION
+    {REG_EMS_ENABLE, 1},
+#endif
 };
 const size_t DANGER_READS_COUNT = sizeof(DANGER_READS) / sizeof(DANGER_READS[0]);
 #endif
@@ -552,9 +556,9 @@ uint16_t encode_time(uint8_t hour, uint8_t minute) { return uint16_t(hour) << 8 
 
 static bool valid_time(int32_t value) { return value >= 0 && (value >> 8) < 24 && (value & 0xFF) < 60; }
 
-// 10 kW is the factory max charge and discharge rate. Nothing higher is allowed until the inverter's real limits are
-// known.
-static constexpr int32_t MAX_POWER_W = 10000;
+// As the app does: these are sent as typed, checked only to fit a signed 16-bit register.
+static constexpr int32_t INT16_LOW = -32768;
+static constexpr int32_t INT16_HIGH = 32767;
 
 Refusal check_write_value(uint16_t addr, int32_t value) {
   switch (addr) {
@@ -562,11 +566,10 @@ Refusal check_write_value(uint16_t addr, int32_t value) {
       return operating_mode_name(value) != nullptr ? Refusal::NONE : Refusal::OUT_OF_RANGE;
     case REG_BACKUP_RESERVE:
     case REG_PROTECTION_LIMIT:
-      return value >= 0 && value <= 100 ? Refusal::NONE : Refusal::OUT_OF_RANGE;
     case REG_EXPORT_LIMIT:
     case REG_MAX_CHARGE_RATE:
     case REG_MAX_DISCHARGE_RATE:
-      return value >= 0 && value <= MAX_POWER_W ? Refusal::NONE : Refusal::OUT_OF_RANGE;
+      return value >= INT16_LOW && value <= INT16_HIGH ? Refusal::NONE : Refusal::OUT_OF_RANGE;
     case REG_SELF_CONSUMPTION_START:
     case REG_SELF_CONSUMPTION_END:
       return valid_time(value) ? Refusal::NONE : Refusal::OUT_OF_RANGE;
@@ -581,8 +584,7 @@ Refusal check_write_value(uint16_t addr, int32_t value) {
   }
 }
 
-// Every condition a write must pass. Backup reserve and protection limit are also checked against each other:
-// protection may not go above reserve.
+// Every condition a write must pass.
 Refusal check_write(const WriteGate &gate, uint16_t addr, int32_t value) {
   Refusal r = check_write_value(addr, value);
   if (r != Refusal::NONE)
@@ -595,14 +597,6 @@ Refusal check_write(const WriteGate &gate, uint16_t addr, int32_t value) {
     return Refusal::NOT_ARMED;
   if (gate.busy)
     return Refusal::BUSY;
-  if (addr == REG_BACKUP_RESERVE || addr == REG_PROTECTION_LIMIT) {
-    if (!gate.limits_known)
-      return Refusal::LIMITS_UNKNOWN;
-    int32_t reserve = addr == REG_BACKUP_RESERVE ? value : gate.backup_reserve;
-    int32_t protection = addr == REG_PROTECTION_LIMIT ? value : gate.protection_limit;
-    if (protection > reserve)
-      return Refusal::PROTECTION_ABOVE_RESERVE;
-  }
   if (addr == REG_SYSTEM_SLEEP || addr == REG_SLEEP_SAVED || addr == REG_SOLAR_ONLY) {
     if (!gate.ems_known)
       return Refusal::EMS_UNKNOWN;
@@ -691,6 +685,11 @@ const char *control_name(uint16_t addr) {
       return "Dark Start Battery shutdown";
     case REG_ZERO_EXPORT:
       return "zero export";
+    case REG_UTILITY_CODE:
+      return "utility code";
+    case REG_EMS_ENABLE:
+    case REG_EMS_SET:
+      return "EMS";
     default:
       return "register";
   }
@@ -712,10 +711,6 @@ const char *refusal_reason(Refusal refusal) {
       return "Acknowledge risk is not on";
     case Refusal::BUSY:
       return "another write is in progress";
-    case Refusal::LIMITS_UNKNOWN:
-      return "backup reserve and protection limit have not been read yet";
-    case Refusal::PROTECTION_ABOVE_RESERVE:
-      return "protection limit would be above backup reserve";
     case Refusal::GRID_NOT_CONNECTED:
       return "grid status is not Connected";
     case Refusal::EMS_UNKNOWN:
@@ -739,10 +734,49 @@ const char *refusal_reason(Refusal refusal) {
 #ifdef USE_DELTA_BDI_DANGER
 // Danger actions. Each is compiled in only when listed under danger_controls.actions. Zero export can be a condition of
 // the utility's interconnection approval.
+// Each utility code is its own Danger action: write 50032, then SaveSystem, as the app does, checked by reading
+// 50032 back.
+#define UTILITY_CODE_ACTION(code, name) \
+  { \
+    "Set utility code: " name, "UTILITY CODE " #code, \
+        {{StepKind::MODBUS, REG_UTILITY_CODE, 0, 0, code}, \
+         {StepKind::FRAMED, 0, FRAMED_SAVE_SYSTEM.cmd, FRAMED_SAVE_SYSTEM.sub, SAVE_SYSTEM_DATA}}, \
+        2, REG_UTILITY_CODE, code \
+  }
+
 const DangerAction DANGER_ACTIONS[] = {
 #ifdef USE_DELTA_BDI_DANGER_ZERO_EXPORT
-    {"Enable zero export", "ZERO EXPORT ON", REG_ZERO_EXPORT, 1},
-    {"Disable zero export", "ZERO EXPORT OFF", REG_ZERO_EXPORT, 0},
+    {"Enable zero export", "ZERO EXPORT ON", {{StepKind::MODBUS, REG_ZERO_EXPORT, 0, 0, 1}}, 1, REG_ZERO_EXPORT, 1},
+    {"Disable zero export", "ZERO EXPORT OFF", {{StepKind::MODBUS, REG_ZERO_EXPORT, 0, 0, 0}}, 1, REG_ZERO_EXPORT, 0},
+#endif
+#ifdef USE_DELTA_BDI_DANGER_UTILITY_CODE
+    UTILITY_CODE_ACTION(0, "IEEE 1547"),
+    UTILITY_CODE_ACTION(1, "IEEE 1547a"),
+    UTILITY_CODE_ACTION(2, "CA Rule 21"),
+    UTILITY_CODE_ACTION(3, "Hawaii/Oahu/Maui"),
+    UTILITY_CODE_ACTION(4, "Molokai/Lanai"),
+    UTILITY_CODE_ACTION(5, "Puerto Rico"),
+    UTILITY_CODE_ACTION(6, "New England"),
+    UTILITY_CODE_ACTION(7, "NYSEG"),
+    UTILITY_CODE_ACTION(9, "Kauai"),
+    UTILITY_CODE_ACTION(10, "IEEE 1547-2018"),
+    UTILITY_CODE_ACTION(11, "IEEE 1547-2018 HECO"),
+    UTILITY_CODE_ACTION(12, "IEEE 1547-2018 NY"),
+    UTILITY_CODE_ACTION(13, "IEEE 1547-2018 BGE"),
+    UTILITY_CODE_ACTION(14, "IEEE 1547-2018 PE"),
+    UTILITY_CODE_ACTION(15, "IEEE 1547-2018 PHI"),
+    UTILITY_CODE_ACTION(17, "IEEE 1547-2018 NY ORU"),
+    UTILITY_CODE_ACTION(19, "IEEE 1547-2018 RPU"),
+    UTILITY_CODE_ACTION(20, "IEEE 1547-2018 Ameren"),
+    UTILITY_CODE_ACTION(21, "IEEE 1547-2018 Sawnee EMC"),
+#endif
+#ifdef USE_DELTA_BDI_DANGER_DISABLE_EMS
+    {"Disable EMS",
+     "DISABLE EMS",
+     {{StepKind::MODBUS, REG_EMS_SET, 0, 0, 0}, {StepKind::MODBUS, REG_SAVE_SYSTEM, 0, 0, 1}},
+     2,
+     REG_EMS_ENABLE,
+     0},
 #endif
 };
 const size_t DANGER_ACTIONS_COUNT = sizeof(DANGER_ACTIONS) / sizeof(DANGER_ACTIONS[0]);
@@ -767,18 +801,53 @@ Refusal check_danger(const DangerGate &gate) {
   return Refusal::NONE;
 }
 
-Frame danger_frame(const DangerAction &action) {
+static bool is_danger_action(const DangerAction &action) {
+  for (const auto &a : DANGER_ACTIONS) {
+    if (&a == &action)
+      return true;
+  }
+  return false;
+}
+
+Frame danger_step_frame(const DangerAction &action, size_t step) {
   Frame f;
-  if (find_danger_action(action.label) != &action)
+  if (!is_danger_action(action) || step >= action.step_count)
     return f;
-  push(f, MODBUS_ADDR);
-  push(f, FN_WRITE_SINGLE);
-  push(f, action.addr >> 8);
-  push(f, action.addr & 0xFF);
-  push(f, action.value >> 8);
-  push(f, action.value & 0xFF);
-  push_modbus_crc(f);
+  const DangerStep &st = action.steps[step];
+  if (st.kind == StepKind::MODBUS) {
+    push(f, MODBUS_ADDR);
+    push(f, FN_WRITE_SINGLE);
+    push(f, st.addr >> 8);
+    push(f, st.addr & 0xFF);
+    push(f, st.value >> 8);
+    push(f, st.value & 0xFF);
+    push_modbus_crc(f);
+  } else {
+    push(f, STX);
+    push(f, ENQ);
+    push(f, FRAMED_ADDR);
+    push(f, 0x03);
+    push(f, st.cmd);
+    push(f, st.sub | FRAMED_WRITE_FLAG);
+    push(f, st.value & 0xFF);
+    uint16_t crc = crc16_framed(f.data + 1, f.len - 1);
+    push(f, crc & 0xFF);
+    push(f, crc >> 8);
+    push(f, ETX);
+  }
   return f;
+}
+
+bool step_acknowledged(const DangerStep &step, const Reply &reply) {
+  if (step.kind == StepKind::MODBUS)
+    return reply.kind == ReplyKind::WRITE_ACK && reply.addr == step.addr && reply.value == step.value;
+  return reply.kind == ReplyKind::FRAMED && reply.fn == step.cmd && (reply.sub & 0x7F) == step.sub;
+}
+
+bool step_rejected(const DangerStep &step, const Reply &reply) {
+  if (step.kind == StepKind::MODBUS)
+    return reply.kind == ReplyKind::EXCEPTION;
+  return reply.kind == ReplyKind::FRAMED_NAK && reply.fn == step.cmd && (reply.sub & 0x7F) == step.sub;
 }
 
 void DangerChallenge::issue(const DangerAction *action, uint16_t code, uint32_t now) {

@@ -21,8 +21,32 @@ CONF_I_UNDERSTAND = "i_understand"
 # The phrase must be typed exactly, so Danger can't be switched on by copying example YAML. Each DANGER_ACTIONS key
 # compiles in its own actions.
 DANGER_PHRASE = "This can disable my inverter or break my grid connection"
+UTILITY_CODES = [
+    "IEEE 1547",
+    "IEEE 1547a",
+    "CA Rule 21",
+    "Hawaii/Oahu/Maui",
+    "Molokai/Lanai",
+    "Puerto Rico",
+    "New England",
+    "NYSEG",
+    "Kauai",
+    "IEEE 1547-2018",
+    "IEEE 1547-2018 HECO",
+    "IEEE 1547-2018 NY",
+    "IEEE 1547-2018 BGE",
+    "IEEE 1547-2018 PE",
+    "IEEE 1547-2018 PHI",
+    "IEEE 1547-2018 NY ORU",
+    "IEEE 1547-2018 RPU",
+    "IEEE 1547-2018 Ameren",
+    "IEEE 1547-2018 Sawnee EMC",
+]
+
 DANGER_ACTIONS = {
     "zero_export": ["Enable zero export", "Disable zero export"],
+    "utility_code": [f"Set utility code: {name}" for name in UTILITY_CODES],
+    "disable_ems": ["Disable EMS"],
 }
 
 

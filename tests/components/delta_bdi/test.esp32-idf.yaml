@@ -32,7 +32,7 @@ delta_bdi:
   caution_controls: true
   time_id: sntp_time
   danger_controls:
-    actions: [zero_export]
+    actions: [zero_export, utility_code, disable_ems]
     i_understand: "This can disable my inverter or break my grid connection"
 
 sensor:

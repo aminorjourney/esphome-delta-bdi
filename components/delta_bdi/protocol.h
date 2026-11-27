@@ -65,6 +65,8 @@ static constexpr uint16_t REG_SLEEP_SAVED = 40610;
 static constexpr uint16_t REG_SOLAR_ONLY = 46607;
 static constexpr uint16_t REG_DS_SHUTDOWN = 40412;
 static constexpr uint16_t REG_DS_CHARGE_STATE = 40413;
+static constexpr uint16_t REG_EMS_SET = 60032;
+static constexpr uint16_t REG_SAVE_SYSTEM = 60030;
 
 static constexpr uint16_t REG_HANDSHAKE = 51030;
 
@@ -94,6 +96,8 @@ static constexpr FramedSpec FRAMED_KEEPALIVE{1, 1};
 static constexpr FramedSpec FRAMED_SYSTEM_VERSION{120, 5};
 static constexpr FramedSpec FRAMED_POWER_VERSION{121, 5};
 static constexpr FramedSpec FRAMED_SAFETY_VERSION{123, 5};
+static constexpr FramedSpec FRAMED_SAVE_SYSTEM{120, 9};
+static constexpr uint8_t SAVE_SYSTEM_DATA = 207;
 
 extern const ReadSpec POLL_READS[];
 extern const size_t POLL_READS_COUNT;
@@ -212,8 +216,6 @@ enum class Refusal : uint8_t {
   STALE,
   NOT_ARMED,
   BUSY,
-  LIMITS_UNKNOWN,
-  PROTECTION_ABOVE_RESERVE,
   GRID_NOT_CONNECTED,
   EMS_UNKNOWN,
   WRONG_SLEEP_REGISTER,
@@ -265,9 +267,6 @@ struct WriteGate {
   bool fresh{false};
   bool armed{false};
   bool busy{false};
-  bool limits_known{false};
-  int32_t backup_reserve{0};
-  int32_t protection_limit{0};
   bool ems_known{false};
   bool ems_enabled{false};
   bool grid_tied_only{false};
@@ -287,11 +286,25 @@ uint16_t encode_time(uint8_t hour, uint8_t minute);
 extern const ReadSpec DANGER_READS[];
 extern const size_t DANGER_READS_COUNT;
 
+enum class StepKind : uint8_t { MODBUS, FRAMED };
+
+struct DangerStep {
+  StepKind kind;
+  uint16_t addr;
+  uint8_t cmd;
+  uint8_t sub;
+  uint16_t value;
+};
+
+static constexpr size_t MAX_DANGER_STEPS = 2;
+
 struct DangerAction {
   const char *label;
   const char *phrase;
-  uint16_t addr;
-  uint16_t value;
+  DangerStep steps[MAX_DANGER_STEPS];
+  uint8_t step_count;
+  uint16_t check_addr;
+  uint16_t check_value;
 };
 extern const DangerAction DANGER_ACTIONS[];
 extern const size_t DANGER_ACTIONS_COUNT;
@@ -304,7 +317,9 @@ struct DangerGate {
   bool busy{false};
 };
 Refusal check_danger(const DangerGate &gate);
-Frame danger_frame(const DangerAction &action);
+Frame danger_step_frame(const DangerAction &action, size_t step);
+bool step_acknowledged(const DangerStep &step, const Reply &reply);
+bool step_rejected(const DangerStep &step, const Reply &reply);
 
 static constexpr uint32_t DANGER_WINDOW_MS = 60000;
 static constexpr size_t DANGER_PROMPT_LEN = 64;

@@ -1,5 +1,6 @@
 #include "../../components/delta_bdi/protocol.h"
 
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -414,17 +415,7 @@ static void test_acknowledge() {
 
 #ifdef USE_DELTA_BDI_DANGER
 static void test_danger_actions() {
-  const DangerAction *on = find_danger_action("Enable zero export");
-  const DangerAction *off = find_danger_action("Disable zero export");
-  CHECK(on != nullptr && off != nullptr && on->step_count == 1 && on->check_addr == REG_ZERO_EXPORT &&
-        on->check_value == 1 && off->check_value == 0);
-  CHECK(find_danger_action("None") == nullptr);
-  Frame f = danger_step_frame(*on, 0);
-  CHECK(f.len == 8 && f.data[0] == 0x01 && f.data[1] == 0x06 && f.data[2] == 0x9E && f.data[3] == 0x1E &&
-        f.data[4] == 0x00 && f.data[5] == 0x01 && crc16_modbus(f.data, 6) == uint16_t(f.data[6] | (f.data[7] << 8)));
-  CHECK(danger_step_frame(*on, 1).empty());
-  DangerAction forged = *on;
-  CHECK(danger_step_frame(forged, 0).empty());
+  CHECK(DANGER_ACTIONS_COUNT > 0);
 #ifdef USE_DELTA_BDI_CAUTION
   CHECK(write_frame(REG_ZERO_EXPORT, 1).empty());
   CHECK(write_frame(REG_UTILITY_CODE, 1).empty());
@@ -432,7 +423,24 @@ static void test_danger_actions() {
 #endif
   CHECK(find_read(REG_ZERO_EXPORT) != nullptr && find_read(REG_ZERO_EXPORT)->count == 1);
   CHECK(find_read(REG_EMS_ENABLE) != nullptr);
+  CHECK(find_danger_action("None") == nullptr);
 
+#ifdef USE_DELTA_BDI_DANGER_ZERO_EXPORT
+  const DangerAction *on = find_danger_action("Enable zero export");
+  const DangerAction *off = find_danger_action("Disable zero export");
+  CHECK(on != nullptr && off != nullptr && on->step_count == 1 && on->check_addr == REG_ZERO_EXPORT &&
+        on->check_value == 1 && off->check_value == 0);
+  Frame f = danger_step_frame(*on, 0);
+  CHECK(f.len == 8 && f.data[0] == 0x01 && f.data[1] == 0x06 && f.data[2] == 0x9E && f.data[3] == 0x1E &&
+        f.data[4] == 0x00 && f.data[5] == 0x01 && crc16_modbus(f.data, 6) == uint16_t(f.data[6] | (f.data[7] << 8)));
+  CHECK(danger_step_frame(*on, 1).empty());
+  DangerAction forged = *on;
+  CHECK(danger_step_frame(forged, 0).empty());
+#else
+  CHECK(find_danger_action("Enable zero export") == nullptr);
+#endif
+
+#ifdef USE_DELTA_BDI_DANGER_UTILITY_CODE
   const DangerAction *uc = find_danger_action("Set utility code: IEEE 1547-2018");
   CHECK(uc != nullptr && std::strcmp(uc->phrase, "UTILITY CODE 10") == 0 && uc->step_count == 2 &&
         uc->check_addr == REG_UTILITY_CODE && uc->check_value == 10);
@@ -463,11 +471,18 @@ static void test_danger_actions() {
   Reply sn = r.feed(save_nak.data(), save_nak.size());
   CHECK(!step_acknowledged(uc->steps[1], sn) && step_rejected(uc->steps[1], sn));
   CHECK(!step_acknowledged(uc->steps[0], sa));
+#else
+  CHECK(find_danger_action("Set utility code: IEEE 1547a") == nullptr);
+#endif
 
+#ifdef USE_DELTA_BDI_DANGER_DISABLE_EMS
   const DangerAction *ems = find_danger_action("Disable EMS");
   CHECK(ems != nullptr && ems->step_count == 2 && ems->steps[0].addr == REG_EMS_SET && ems->steps[0].value == 0 &&
         ems->steps[1].addr == REG_SAVE_SYSTEM && ems->steps[1].value == 1 && ems->check_addr == REG_EMS_ENABLE &&
         ems->check_value == 0);
+#else
+  CHECK(find_danger_action("Disable EMS") == nullptr);
+#endif
   for (size_t i = 0; i < DANGER_ACTIONS_COUNT; i++) {
     for (size_t k = 0; k < DANGER_ACTIONS[i].step_count; k++) {
       const DangerStep &st = DANGER_ACTIONS[i].steps[k];
@@ -491,28 +506,37 @@ static void test_danger_gate() {
 }
 
 static void test_danger_challenge() {
-  const DangerAction *on = find_danger_action("Enable zero export");
+  const DangerAction *on = &DANGER_ACTIONS[0];
+  auto typed = [on](const char *pad, const char *code, const char *tail = "") {
+    static char buf[DANGER_PROMPT_LEN + 4];
+    std::snprintf(buf, sizeof(buf), "%s%s %s%s", pad, on->phrase, code, tail);
+    return buf;
+  };
   const DangerAction *got = nullptr;
   DangerChallenge c;
-  CHECK(c.confirm("ZERO EXPORT ON 0482", 0, &got) == ChallengeResult::NO_CHALLENGE && got == nullptr);
+  CHECK(c.confirm(typed("", "0482"), 0, &got) == ChallengeResult::NO_CHALLENGE && got == nullptr);
   c.issue(on, 482, 1000);
   char want[DANGER_PROMPT_LEN];
   c.expected(want, sizeof(want));
-  CHECK(std::strcmp(want, "ZERO EXPORT ON 0482") == 0);
+  CHECK(std::strcmp(want, typed("", "0482")) == 0);
   CHECK(c.active(60999) && !c.active(61000));
   CHECK(c.seconds_left(1000) == 60 && c.seconds_left(60999) == 1 && c.seconds_left(61000) == 0);
-  CHECK(c.confirm("  ZERO EXPORT ON 0482 ", 2000, &got) == ChallengeResult::OK && got == on);
+  CHECK(c.confirm(typed("  ", "0482", " "), 2000, &got) == ChallengeResult::OK && got == on);
   CHECK(!c.pending());
-  CHECK(c.confirm("ZERO EXPORT ON 0482", 2001, &got) == ChallengeResult::NO_CHALLENGE);
+  CHECK(c.confirm(typed("", "0482"), 2001, &got) == ChallengeResult::NO_CHALLENGE);
   c.issue(on, 482, 1000);
-  CHECK(c.confirm("ZERO EXPORT ON 0483", 2000, &got) == ChallengeResult::MISMATCH && got == nullptr);
-  CHECK(c.confirm("ZERO EXPORT ON 0482", 2001, &got) == ChallengeResult::NO_CHALLENGE);
+  CHECK(c.confirm(typed("", "0483"), 2000, &got) == ChallengeResult::MISMATCH && got == nullptr);
+  CHECK(c.confirm(typed("", "0482"), 2001, &got) == ChallengeResult::NO_CHALLENGE);
   c.issue(on, 482, 1000);
-  CHECK(c.confirm("zero export on 0482", 2000, &got) == ChallengeResult::MISMATCH);
+  char lower[DANGER_PROMPT_LEN + 4];
+  std::snprintf(lower, sizeof(lower), "%s", typed("", "0482"));
+  for (char *p = lower; *p; p++)
+    *p = static_cast<char>(std::tolower(static_cast<unsigned char>(*p)));
+  CHECK(c.confirm(lower, 2000, &got) == ChallengeResult::MISMATCH);
   c.issue(on, 482, 1000);
-  CHECK(c.confirm("ZERO EXPORT ON 0482", 61000, &got) == ChallengeResult::EXPIRED && got == nullptr);
+  CHECK(c.confirm(typed("", "0482"), 61000, &got) == ChallengeResult::EXPIRED && got == nullptr);
   c.issue(on, 7, 0xFFFFF000u);
-  CHECK(c.confirm("ZERO EXPORT ON 0007", 0x00000100u, &got) == ChallengeResult::OK);
+  CHECK(c.confirm(typed("", "0007"), 0x00000100u, &got) == ChallengeResult::OK);
 }
 #endif
 

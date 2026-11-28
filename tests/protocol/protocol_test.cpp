@@ -1,5 +1,6 @@
 #include "../../components/delta_bdi/protocol.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
@@ -72,7 +73,7 @@ static void test_read_frames() {
 }
 
 static void test_allowlist_refuses() {
-  CHECK(read_frame(50033).empty());
+  CHECK(read_frame(50038).empty());
   CHECK(read_frame(0).empty());
 #ifndef USE_DELTA_BDI_DANGER
   CHECK(read_frame(REG_ZERO_EXPORT).empty());
@@ -515,7 +516,59 @@ static void test_danger_challenge() {
 }
 #endif
 
+#ifdef USE_DELTA_BDI_GRID_CODE
+static bool near(float a, float b) { return std::fabs(a - b) < 0.001f; }
+
+static void test_grid_code() {
+  const GridCodeSetting &ov2_time = GRID_CODE_SETTINGS[find_grid_code_setting(41613)];
+  CHECK(near(decode_grid_code(ov2_time, 16), 0.16f));
+  const GridCodeSetting &ov2 = GRID_CODE_SETTINGS[find_grid_code_setting(41616)];
+  CHECK(near(decode_grid_code(ov2, 120), 120.0f));
+  const GridCodeSetting &of2 = GRID_CODE_SETTINGS[find_grid_code_setting(44014)];
+  CHECK(near(decode_grid_code(of2, 6200), 62.0f));
+  const GridCodeSetting &uf1_time = GRID_CODE_SETTINGS[find_grid_code_setting(43617)];
+  CHECK(near(decode_grid_code(uf1_time, 30000), 300.0f));
+  CHECK(near(decode_grid_code(uf1_time, 60000), 600.0f));
+  CHECK(near(decode_grid_code(uf1_time, 60001), 600.1f));
+  CHECK(near(decode_grid_code(uf1_time, 65535), 1153.5f));
+  const GridCodeSetting &fw_start = GRID_CODE_SETTINGS[find_grid_code_setting(41091)];
+  CHECK(near(decode_grid_code(fw_start, 36), 60.36f));
+  CHECK(near(decode_grid_code(fw_start, 0xFFDC), 59.64f));
+  const GridCodeSetting &pf = GRID_CODE_SETTINGS[find_grid_code_setting(40616)];
+  CHECK(near(decode_grid_code(pf, 1000), 1.0f));
+  CHECK(near(decode_grid_code(pf, uint16_t(-900)), -0.9f));
+  const GridCodeSetting &q1 = GRID_CODE_SETTINGS[find_grid_code_setting(40715)];
+  CHECK(near(decode_grid_code(q1, uint16_t(-440)), -44.0f));
+
+  for (size_t i = 0; i < GRID_CODE_SETTINGS_COUNT; i++) {
+    uint16_t addr = GRID_CODE_SETTINGS[i].read.addr;
+    CHECK(find_grid_code_setting(addr) == int(i));
+    CHECK(!read_frame(addr).empty());
+    CHECK(GRID_CODE_SETTINGS[i].divisor != 0);
+  }
+  Frame fn = read_frame(REG_GRID_FUNCTIONS);
+  CHECK(!fn.empty() && fn.data[5] == 2);
+  CHECK(!read_frame(REG_POWER_PRIORITY).empty());
+  CHECK(is_framed_read(FRAMED_GRID_VOLTAGE.cmd, FRAMED_GRID_VOLTAGE.sub));
+
+  uint8_t v208[] = {15};
+  uint8_t v240[] = {17};
+  uint8_t odd[] = {3};
+  CHECK(near(decode_grid_voltage(v208, 1), 208.0f));
+  CHECK(near(decode_grid_voltage(v240, 1), 240.0f));
+  CHECK(std::isnan(decode_grid_voltage(odd, 1)));
+  CHECK(std::isnan(decode_grid_voltage(v208, 0)));
+}
+#else
+static void test_grid_code() {
+  CHECK(read_frame(41613).empty());
+  CHECK(read_frame(49908).empty());
+  CHECK(!is_framed_read(80, 10));
+}
+#endif
+
 int main() {
+  test_grid_code();
 #ifdef USE_DELTA_BDI_DANGER
   test_danger_actions();
   test_danger_gate();

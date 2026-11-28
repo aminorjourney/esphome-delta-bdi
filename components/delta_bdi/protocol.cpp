@@ -1,5 +1,6 @@
 #include "protocol.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 
@@ -94,8 +95,99 @@ const FramedSpec FRAMED_FAULT_READS[] = {
 const size_t FRAMED_FAULT_READS_COUNT = sizeof(FRAMED_FAULT_READS) / sizeof(FRAMED_FAULT_READS[0]);
 
 static const FramedSpec FRAMED_OTHER_READS[] = {
-    FRAMED_SERIAL, FRAMED_KEEPALIVE, FRAMED_SYSTEM_VERSION, FRAMED_POWER_VERSION, FRAMED_SAFETY_VERSION,
+    FRAMED_SERIAL,       FRAMED_KEEPALIVE, FRAMED_SYSTEM_VERSION, FRAMED_POWER_VERSION, FRAMED_SAFETY_VERSION,
+#ifdef USE_DELTA_BDI_GRID_CODE
+    FRAMED_GRID_VOLTAGE,
+#endif
 };
+
+#ifdef USE_DELTA_BDI_GRID_CODE
+// Scale, sign and special encodings as M Professional (1.4.34) decodes them.
+const GridCodeSetting GRID_CODE_SETTINGS[GRID_CODE_SETTINGS_COUNT] = {
+    {{50033, 1}, 100, GridCodeDecode::UNSIGNED},     // synchronisation time, s
+    {{50034, 1}, 10, GridCodeDecode::UNSIGNED},      // sync voltage low, %
+    {{50035, 1}, 10, GridCodeDecode::UNSIGNED},      // sync voltage high, %
+    {{50036, 1}, 100, GridCodeDecode::UNSIGNED},     // sync frequency low, Hz
+    {{50037, 1}, 100, GridCodeDecode::UNSIGNED},     // sync frequency high, Hz
+    {{49906, 1}, 10, GridCodeDecode::UNSIGNED},      // soft start ramp, %/min
+    {{49901, 1}, 10, GridCodeDecode::UNSIGNED},      // normal ramp, %/min
+    {{41616, 1}, 1, GridCodeDecode::UNSIGNED},       // OV2 voltage, %
+    {{41613, 1}, 100, GridCodeDecode::UNSIGNED},     // OV2 time, s
+    {{41618, 1}, 1, GridCodeDecode::UNSIGNED},       // OV1 voltage, %
+    {{41617, 1}, 100, GridCodeDecode::UNSIGNED},     // OV1 time, s
+    {{41226, 1}, 1, GridCodeDecode::UNSIGNED},       // UV1 voltage, %
+    {{41225, 1}, 100, GridCodeDecode::UNSIGNED},     // UV1 time, s
+    {{41222, 1}, 1, GridCodeDecode::UNSIGNED},       // UV2 voltage, %
+    {{41221, 1}, 100, GridCodeDecode::UNSIGNED},     // UV2 time, s
+    {{41218, 1}, 1, GridCodeDecode::UNSIGNED},       // UV3 voltage, %
+    {{41217, 1}, 100, GridCodeDecode::UNSIGNED},     // UV3 time, s
+    {{44014, 1}, 100, GridCodeDecode::UNSIGNED},     // OF2 frequency, Hz
+    {{44013, 1}, 100, GridCodeDecode::TRIP_TIME},    // OF2 time, s
+    {{44018, 1}, 100, GridCodeDecode::UNSIGNED},     // OF1 frequency, Hz
+    {{44017, 1}, 100, GridCodeDecode::TRIP_TIME},    // OF1 time, s
+    {{43618, 1}, 100, GridCodeDecode::UNSIGNED},     // UF1 frequency, Hz
+    {{43617, 1}, 100, GridCodeDecode::TRIP_TIME},    // UF1 time, s
+    {{43614, 1}, 100, GridCodeDecode::UNSIGNED},     // UF2 frequency, Hz
+    {{43613, 1}, 100, GridCodeDecode::TRIP_TIME},    // UF2 time, s
+    {{40611, 1}, 10, GridCodeDecode::SIGNED},        // fixed power limit, %
+    {{41091, 1}, 100, GridCodeDecode::FREQ_OFFSET},  // freq-watt start, Hz
+    {{41092, 1}, 100, GridCodeDecode::FREQ_OFFSET},  // freq-watt stop, Hz
+    {{41090, 1}, 10, GridCodeDecode::UNSIGNED},      // freq-watt gradient, %/Hz
+    {{49913, 1}, 10, GridCodeDecode::UNSIGNED},      // freq-watt response time, s
+    {{42416, 1}, 10, GridCodeDecode::UNSIGNED},      // volt-watt V1, %
+    {{42417, 1}, 10, GridCodeDecode::SIGNED},        // volt-watt P1, %
+    {{42418, 1}, 10, GridCodeDecode::UNSIGNED},      // volt-watt V2, %
+    {{42419, 1}, 10, GridCodeDecode::SIGNED},        // volt-watt P2, %
+    {{49912, 1}, 10, GridCodeDecode::UNSIGNED},      // volt-watt response time, s
+    {{40616, 1}, 1000, GridCodeDecode::SIGNED},      // fixed power factor
+    {{40714, 1}, 10, GridCodeDecode::UNSIGNED},      // volt-var V1, %
+    {{40715, 1}, 10, GridCodeDecode::SIGNED},        // volt-var Q1, %
+    {{40716, 1}, 10, GridCodeDecode::UNSIGNED},      // volt-var V2, %
+    {{40717, 1}, 10, GridCodeDecode::SIGNED},        // volt-var Q2, %
+    {{40718, 1}, 10, GridCodeDecode::UNSIGNED},      // volt-var V3, %
+    {{40719, 1}, 10, GridCodeDecode::SIGNED},        // volt-var Q3, %
+    {{40720, 1}, 10, GridCodeDecode::UNSIGNED},      // volt-var V4, %
+    {{40721, 1}, 10, GridCodeDecode::SIGNED},        // volt-var Q4, %
+    {{40762, 1}, 10, GridCodeDecode::UNSIGNED},      // volt-var response time, s
+};
+
+const ReadSpec GRID_CODE_OTHER_READS[] = {{REG_GRID_FUNCTIONS, 2}, {REG_POWER_PRIORITY, 1}};
+const size_t GRID_CODE_OTHER_READS_COUNT = sizeof(GRID_CODE_OTHER_READS) / sizeof(GRID_CODE_OTHER_READS[0]);
+
+int find_grid_code_setting(uint16_t addr) {
+  for (size_t i = 0; i < GRID_CODE_SETTINGS_COUNT; i++) {
+    if (GRID_CODE_SETTINGS[i].read.addr == addr)
+      return int(i);
+  }
+  return -1;
+}
+
+// Frequency trip times count 0.01 s up to a raw 60000 (600 s), then 0.1 s per step above it.
+float decode_grid_code(const GridCodeSetting &setting, uint32_t raw) {
+  uint16_t u = raw & 0xFFFF;
+  auto s = static_cast<int16_t>(u);
+  switch (setting.decode) {
+    case GridCodeDecode::SIGNED:
+      return float(s) / setting.divisor;
+    case GridCodeDecode::TRIP_TIME:
+      return u <= 60000 ? u / 100.0f : ((u - 60000) * 10 + 60000) / 100.0f;
+    case GridCodeDecode::FREQ_OFFSET:
+      return 60.0f + float(s) / setting.divisor;
+    default:
+      return float(u) / setting.divisor;
+  }
+}
+
+float decode_grid_voltage(const uint8_t *data, size_t len) {
+  if (len < 1)
+    return NAN;
+  if (data[0] == 15)
+    return 208.0f;
+  if (data[0] == 17)
+    return 240.0f;
+  return NAN;
+}
+#endif
 
 static uint16_t crc16_a001(uint16_t crc, const uint8_t *data, size_t len) {
   for (size_t i = 0; i < len; i++) {
@@ -127,6 +219,15 @@ const ReadSpec *find_read(uint16_t addr) {
 #endif
 #ifdef USE_DELTA_BDI_DANGER
   for (const auto &r : DANGER_READS) {
+    if (r.addr == addr)
+      return &r;
+  }
+#endif
+#ifdef USE_DELTA_BDI_GRID_CODE
+  int i = find_grid_code_setting(addr);
+  if (i >= 0)
+    return &GRID_CODE_SETTINGS[i].read;
+  for (const auto &r : GRID_CODE_OTHER_READS) {
     if (r.addr == addr)
       return &r;
   }

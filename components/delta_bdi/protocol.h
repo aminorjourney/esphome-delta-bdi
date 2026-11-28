@@ -108,6 +108,36 @@ extern const size_t FRAMED_IDENTITY_READS_COUNT;
 extern const FramedSpec FRAMED_FAULT_READS[];
 extern const size_t FRAMED_FAULT_READS_COUNT;
 
+#ifdef USE_DELTA_BDI_GRID_CODE
+// Grid-code settings as M Professional's Grid Code screen reads them (utility codes below 10). Read only.
+static constexpr uint32_t GRID_CODE_UTILITY_CODE_LIMIT = 10;
+static constexpr uint16_t REG_POWER_PRIORITY = 49900;
+static constexpr uint16_t REG_GRID_FUNCTIONS = 49908;
+static constexpr FramedSpec FRAMED_GRID_VOLTAGE{80, 10};
+static constexpr uint32_t GRID_FN_FIXED_POWER = 1u << 0;
+static constexpr uint32_t GRID_FN_FIXED_POWER_FACTOR = 1u << 2;
+static constexpr uint32_t GRID_FN_VOLT_VAR = 1u << 3;
+static constexpr uint32_t GRID_FN_FREQ_WATT = 1u << 4;
+static constexpr uint32_t GRID_FN_VOLT_WATT = 1u << 10;
+
+enum class GridCodeDecode : uint8_t { UNSIGNED, SIGNED, TRIP_TIME, FREQ_OFFSET };
+
+struct GridCodeSetting {
+  ReadSpec read;
+  uint16_t divisor;
+  GridCodeDecode decode;
+};
+
+static constexpr size_t GRID_CODE_SETTINGS_COUNT = 45;
+extern const GridCodeSetting GRID_CODE_SETTINGS[GRID_CODE_SETTINGS_COUNT];
+extern const ReadSpec GRID_CODE_OTHER_READS[];
+extern const size_t GRID_CODE_OTHER_READS_COUNT;
+
+int find_grid_code_setting(uint16_t addr);
+float decode_grid_code(const GridCodeSetting &setting, uint32_t raw);
+float decode_grid_voltage(const uint8_t *data, size_t len);
+#endif
+
 struct Frame {
   uint8_t data[MAX_FRAME]{};
   uint8_t len{0};

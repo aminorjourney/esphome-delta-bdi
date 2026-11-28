@@ -59,6 +59,9 @@ class DeltaBdi : public ble_client::BLEClientNode, public DeltaBdiListener, publ
 #ifdef USE_DELTA_BDI_WRITES
   SUB_SENSOR(gate_time_left)
 #endif
+#ifdef USE_DELTA_BDI_GRID_CODE
+  SUB_SENSOR(grid_nominal_voltage)
+#endif
 #endif
 #ifdef USE_BINARY_SENSOR
   SUB_BINARY_SENSOR(link_connected)
@@ -69,6 +72,13 @@ class DeltaBdi : public ble_client::BLEClientNode, public DeltaBdiListener, publ
   SUB_BINARY_SENSOR(solar_meter_online)
   SUB_BINARY_SENSOR(cloud_connected)
   SUB_BINARY_SENSOR(battery_installed)
+#ifdef USE_DELTA_BDI_GRID_CODE
+  SUB_BINARY_SENSOR(fixed_power_enabled)
+  SUB_BINARY_SENSOR(fixed_power_factor_enabled)
+  SUB_BINARY_SENSOR(volt_var_enabled)
+  SUB_BINARY_SENSOR(freq_watt_enabled)
+  SUB_BINARY_SENSOR(volt_watt_enabled)
+#endif
 #endif
 #ifdef USE_TEXT_SENSOR
   SUB_TEXT_SENSOR(running_mode)
@@ -101,6 +111,9 @@ class DeltaBdi : public ble_client::BLEClientNode, public DeltaBdiListener, publ
   SUB_TEXT_SENSOR(whb_version)
   SUB_TEXT_SENSOR(installation_type)
   SUB_TEXT_SENSOR(fingerprint)
+#ifdef USE_DELTA_BDI_GRID_CODE
+  SUB_TEXT_SENSOR(power_priority)
+#endif
 #ifdef USE_DELTA_BDI_DANGER
   SUB_TEXT_SENSOR(danger_prompt)
 #endif
@@ -122,6 +135,9 @@ class DeltaBdi : public ble_client::BLEClientNode, public DeltaBdiListener, publ
   bool writes_allowed() const { return this->fingerprint_known_; }
 #ifdef USE_TIME
   void set_clock(time::RealTimeClock *clock) { this->clock_ = clock; }
+#endif
+#if defined(USE_SENSOR) && defined(USE_DELTA_BDI_GRID_CODE)
+  void set_grid_code_sensor(uint16_t addr, sensor::Sensor *sensor);
 #endif
 
 #ifdef USE_DELTA_BDI_CAUTION
@@ -185,6 +201,10 @@ class DeltaBdi : public ble_client::BLEClientNode, public DeltaBdiListener, publ
   void update_grid_status_();
   void observe_unidentified_(size_t index, uint16_t addr, uint32_t value);
   bool send_identity_read_();
+#ifdef USE_DELTA_BDI_GRID_CODE
+  bool send_grid_code_read_();
+  bool handle_grid_code_read_(uint16_t addr, uint32_t value);
+#endif
   size_t poll_count_() const;
   const ReadSpec &poll_spec_(size_t index) const;
 #ifdef USE_DELTA_BDI_WRITES
@@ -246,6 +266,14 @@ class DeltaBdi : public ble_client::BLEClientNode, public DeltaBdiListener, publ
   Identity identity_;
   size_t identity_next_{0};
   bool identity_pending_{false};
+  int32_t utility_code_{-1};
+#ifdef USE_DELTA_BDI_GRID_CODE
+  size_t grid_code_next_{0};
+  bool grid_code_pending_{false};
+#ifdef USE_SENSOR
+  sensor::Sensor *grid_code_sensors_[GRID_CODE_SETTINGS_COUNT]{};
+#endif
+#endif
   enum class Battery : uint8_t { UNKNOWN, PRESENT, ABSENT };
   Battery battery_{Battery::UNKNOWN};
   uint8_t bms_seen_{0};

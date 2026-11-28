@@ -45,8 +45,26 @@ BINARY_SENSORS = {
     ),
 }
 
+# Grid-code function switches (register 49909), read only.
+GRID_CODE_BINARY_SENSORS = {
+    key: binary_sensor.binary_sensor_schema(
+        entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
+        icon="mdi:transmission-tower-export",
+    )
+    for key in (
+        "fixed_power_enabled",
+        "fixed_power_factor_enabled",
+        "volt_var_enabled",
+        "freq_watt_enabled",
+        "volt_watt_enabled",
+    )
+}
+
 CONFIG_SCHEMA = DELTA_BDI_COMPONENT_SCHEMA.extend(
-    {cv.Optional(key): schema for key, schema in BINARY_SENSORS.items()}
+    {
+        cv.Optional(key): schema
+        for key, schema in (BINARY_SENSORS | GRID_CODE_BINARY_SENSORS).items()
+    }
 )
 
 
@@ -55,7 +73,9 @@ FINAL_VALIDATE_SCHEMA = final_validate_platform(())
 
 async def to_code(config: ConfigType) -> None:
     hub = await cg.get_variable(config[CONF_DELTA_BDI_ID])
-    for key in BINARY_SENSORS:
+    for key in BINARY_SENSORS | GRID_CODE_BINARY_SENSORS:
         if conf := config.get(key):
+            if key in GRID_CODE_BINARY_SENSORS:
+                cg.add_define("USE_DELTA_BDI_GRID_CODE")
             sens = await binary_sensor.new_binary_sensor(conf)
             cg.add(getattr(hub, f"set_{key}_binary_sensor")(sens))

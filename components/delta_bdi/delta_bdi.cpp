@@ -31,6 +31,9 @@ static constexpr uint32_t FRESH_FOR_MS = 30000;
 static constexpr uint32_t FRESHNESS_INTERVAL_MS = 5000;
 static constexpr uint32_t KEEPALIVE_INTERVAL_MS = 1000;
 static constexpr uint32_t IDENTITY_INTERVAL_MS = 600000;
+#ifdef USE_DELTA_BDI_GRID_CODE
+static constexpr uint32_t GRID_CODE_INTERVAL_MS = 1800000;
+#endif
 #ifdef USE_DELTA_BDI_WRITES
 static constexpr uint32_t WRITE_CHECK_MS = 1000;
 static constexpr uint32_t WRITE_TIMEOUT_MS = 3000;
@@ -62,6 +65,12 @@ void DeltaBdi::setup() {
   });
 #ifdef USE_DELTA_BDI_WRITES
   this->set_interval("write_checks", WRITE_CHECK_MS, [this]() { this->check_writes_(); });
+#endif
+#ifdef USE_DELTA_BDI_GRID_CODE
+  this->set_interval("grid_code", GRID_CODE_INTERVAL_MS, [this]() {
+    this->grid_code_next_ = 0;
+    this->grid_code_pending_ = this->link_up_;
+  });
 #endif
 }
 
@@ -184,6 +193,11 @@ void DeltaBdi::update() {
   }
   if (this->identity_pending_ && this->send_identity_read_())
     return;
+#ifdef USE_DELTA_BDI_GRID_CODE
+  // Every other tick, so live values keep updating while the settings are read.
+  if (this->grid_code_pending_ && (t & 1) && this->send_grid_code_read_())
+    return;
+#endif
   if (this->framed_due_) {
     this->framed_due_ = false;
     const FramedSpec &l = FRAMED_FAULT_READS[this->next_framed_];
@@ -204,6 +218,74 @@ bool DeltaBdi::send_identity_read_() {
   this->identity_pending_ = false;
   return false;
 }
+
+#ifdef USE_DELTA_BDI_GRID_CODE
+// These registers hold the settings only for utility codes below 10, so wait until the code has been read.
+bool DeltaBdi::send_grid_code_read_() {
+  if (this->utility_code_ < 0)
+    return false;
+  if (uint32_t(this->utility_code_) >= GRID_CODE_UTILITY_CODE_LIMIT) {
+    this->grid_code_pending_ = false;
+    return false;
+  }
+  for (;;) {
+    size_t i = this->grid_code_next_++;
+    if (i < GRID_CODE_SETTINGS_COUNT) {
+#ifdef USE_SENSOR
+      if (this->grid_code_sensors_[i] != nullptr)
+        return this->send_(read_frame(GRID_CODE_SETTINGS[i].read.addr));
+#endif
+      continue;
+    }
+    i -= GRID_CODE_SETTINGS_COUNT;
+    if (i < GRID_CODE_OTHER_READS_COUNT)
+      return this->send_(read_frame(GRID_CODE_OTHER_READS[i].addr));
+    if (i == GRID_CODE_OTHER_READS_COUNT)
+      return this->send_(framed_request(FRAMED_GRID_VOLTAGE.cmd, FRAMED_GRID_VOLTAGE.sub));
+    this->grid_code_pending_ = false;
+    return false;
+  }
+}
+
+bool DeltaBdi::handle_grid_code_read_(uint16_t addr, uint32_t value) {
+  if (addr == REG_GRID_FUNCTIONS) {
+#ifdef USE_BINARY_SENSOR
+    uint32_t flags = value & 0xFFFF;
+    PUBLISH_STATE(this->fixed_power_enabled_binary_sensor_, (flags & GRID_FN_FIXED_POWER) != 0);
+    PUBLISH_STATE(this->fixed_power_factor_enabled_binary_sensor_, (flags & GRID_FN_FIXED_POWER_FACTOR) != 0);
+    PUBLISH_STATE(this->volt_var_enabled_binary_sensor_, (flags & GRID_FN_VOLT_VAR) != 0);
+    PUBLISH_STATE(this->freq_watt_enabled_binary_sensor_, (flags & GRID_FN_FREQ_WATT) != 0);
+    PUBLISH_STATE(this->volt_watt_enabled_binary_sensor_, (flags & GRID_FN_VOLT_WATT) != 0);
+#endif
+    return true;
+  }
+  if (addr == REG_POWER_PRIORITY) {
+#ifdef USE_TEXT_SENSOR
+    this->publish_code_text_(this->power_priority_text_sensor_,
+                             value == 1   ? "Active"
+                             : value == 0 ? "Reactive"
+                                          : nullptr,
+                             value);
+#endif
+    return true;
+  }
+  int i = find_grid_code_setting(addr);
+  if (i < 0)
+    return false;
+#ifdef USE_SENSOR
+  PUBLISH_STATE(this->grid_code_sensors_[i], decode_grid_code(GRID_CODE_SETTINGS[i], value));
+#endif
+  return true;
+}
+
+#ifdef USE_SENSOR
+void DeltaBdi::set_grid_code_sensor(uint16_t addr, sensor::Sensor *sensor) {
+  int i = find_grid_code_setting(addr);
+  if (i >= 0)
+    this->grid_code_sensors_[i] = sensor;
+}
+#endif
+#endif
 
 // With no battery reported, battery registers aren't polled, which leaves the other registers more time. The
 // identity check on each connect and every 10 minutes turns polling back on if a battery appears.
@@ -259,6 +341,10 @@ void DeltaBdi::start_opening_() {
     this->identity_next_ = 0;
     this->identity_pending_ = true;
     this->bms_seen_ = 0;
+#ifdef USE_DELTA_BDI_GRID_CODE
+    this->grid_code_next_ = 0;
+    this->grid_code_pending_ = true;
+#endif
     this->link_up_ = true;
     ESP_LOGI(TAG, "Link open; polling");
   });
@@ -502,6 +588,12 @@ void DeltaBdi::handle_read_(uint16_t addr, uint32_t value) {
 #ifdef USE_DELTA_BDI_DANGER
   this->watch_value_(addr, value);
 #endif
+  if (addr == REG_UTILITY_CODE)
+    this->utility_code_ = int32_t(value);
+#ifdef USE_DELTA_BDI_GRID_CODE
+  if (this->handle_grid_code_read_(addr, value))
+    return;
+#endif
   auto s16 = static_cast<int16_t>(value & 0xFFFF);
   switch (addr) {
 #ifdef USE_SENSOR
@@ -709,6 +801,15 @@ void DeltaBdi::handle_framed_(const Reply &reply) {
       return;
     }
   }
+#ifdef USE_DELTA_BDI_GRID_CODE
+  if (reply.fn == FRAMED_GRID_VOLTAGE.cmd && reply.sub == FRAMED_GRID_VOLTAGE.sub) {
+#ifdef USE_SENSOR
+    if (reply.kind == ReplyKind::FRAMED)
+      PUBLISH_STATE(this->grid_nominal_voltage_sensor_, decode_grid_voltage(reply.data, reply.data_len));
+#endif
+    return;
+  }
+#endif
   struct Map {
     FramedSpec spec;
     FaultWord word;

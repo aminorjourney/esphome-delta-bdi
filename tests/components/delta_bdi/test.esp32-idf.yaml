@@ -37,6 +37,98 @@ delta_bdi:
 
 sensor:
   - platform: delta_bdi
+    sync_time:
+      name: Sync time
+    sync_voltage_low:
+      name: Sync voltage low
+    sync_voltage_high:
+      name: Sync voltage high
+    sync_frequency_low:
+      name: Sync frequency low
+    sync_frequency_high:
+      name: Sync frequency high
+    soft_start_ramp:
+      name: Soft start ramp
+    normal_ramp:
+      name: Normal ramp
+    ov2_voltage:
+      name: Ov2 voltage
+    ov2_time:
+      name: Ov2 time
+    ov1_voltage:
+      name: Ov1 voltage
+    ov1_time:
+      name: Ov1 time
+    uv1_voltage:
+      name: Uv1 voltage
+    uv1_time:
+      name: Uv1 time
+    uv2_voltage:
+      name: Uv2 voltage
+    uv2_time:
+      name: Uv2 time
+    uv3_voltage:
+      name: Uv3 voltage
+    uv3_time:
+      name: Uv3 time
+    of2_frequency:
+      name: Of2 frequency
+    of2_time:
+      name: Of2 time
+    of1_frequency:
+      name: Of1 frequency
+    of1_time:
+      name: Of1 time
+    uf1_frequency:
+      name: Uf1 frequency
+    uf1_time:
+      name: Uf1 time
+    uf2_frequency:
+      name: Uf2 frequency
+    uf2_time:
+      name: Uf2 time
+    fixed_power_limit:
+      name: Fixed power limit
+    freq_watt_start:
+      name: Freq watt start
+    freq_watt_stop:
+      name: Freq watt stop
+    freq_watt_gradient:
+      name: Freq watt gradient
+    freq_watt_response_time:
+      name: Freq watt response time
+    volt_watt_v1:
+      name: Volt watt v1
+    volt_watt_p1:
+      name: Volt watt p1
+    volt_watt_v2:
+      name: Volt watt v2
+    volt_watt_p2:
+      name: Volt watt p2
+    volt_watt_response_time:
+      name: Volt watt response time
+    fixed_power_factor:
+      name: Fixed power factor
+    volt_var_v1:
+      name: Volt var v1
+    volt_var_q1:
+      name: Volt var q1
+    volt_var_v2:
+      name: Volt var v2
+    volt_var_q2:
+      name: Volt var q2
+    volt_var_v3:
+      name: Volt var v3
+    volt_var_q3:
+      name: Volt var q3
+    volt_var_v4:
+      name: Volt var v4
+    volt_var_q4:
+      name: Volt var q4
+    volt_var_response_time:
+      name: Volt var response time
+    grid_nominal_voltage:
+      name: Grid nominal voltage
     grid_power:
       name: Grid power
     load_power:
@@ -80,6 +172,16 @@ sensor:
 
 binary_sensor:
   - platform: delta_bdi
+    fixed_power_enabled:
+      name: Fixed power enabled
+    fixed_power_factor_enabled:
+      name: Fixed power factor enabled
+    volt_var_enabled:
+      name: Volt var enabled
+    freq_watt_enabled:
+      name: Freq watt enabled
+    volt_watt_enabled:
+      name: Volt watt enabled
     link_connected:
       name: Inverter link connected
     fault:
@@ -99,6 +201,8 @@ binary_sensor:
 
 text_sensor:
   - platform: delta_bdi
+    power_priority:
+      name: Power priority
     running_mode:
       name: Running mode
     grid_status:

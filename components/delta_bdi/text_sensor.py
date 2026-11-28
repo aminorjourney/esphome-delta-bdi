@@ -80,8 +80,19 @@ TEXT_SENSORS = {
     ),
 }
 
+# Grid-code power priority (register 49900), read only.
+GRID_CODE_TEXT_SENSORS = {
+    "power_priority": text_sensor.text_sensor_schema(
+        icon="mdi:transmission-tower-export",
+        entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
+    ),
+}
+
 CONFIG_SCHEMA = DELTA_BDI_COMPONENT_SCHEMA.extend(
-    {cv.Optional(key): schema for key, schema in TEXT_SENSORS.items()}
+    {
+        cv.Optional(key): schema
+        for key, schema in (TEXT_SENSORS | GRID_CODE_TEXT_SENSORS).items()
+    }
 )
 
 
@@ -106,7 +117,9 @@ def FINAL_VALIDATE_SCHEMA(config: ConfigType) -> ConfigType:
 
 async def to_code(config: ConfigType) -> None:
     hub = await cg.get_variable(config[CONF_DELTA_BDI_ID])
-    for key in TEXT_SENSORS:
+    for key in TEXT_SENSORS | GRID_CODE_TEXT_SENSORS:
         if conf := config.get(key):
+            if key in GRID_CODE_TEXT_SENSORS:
+                cg.add_define("USE_DELTA_BDI_GRID_CODE")
             sens = await text_sensor.new_text_sensor(conf)
             cg.add(getattr(hub, f"set_{key}_text_sensor")(sens))

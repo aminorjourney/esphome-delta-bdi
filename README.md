@@ -8,6 +8,20 @@ It works by using an ESP32 board as a bridge. I used a Seeed Studio XIAO ESP32-S
 
 It uses the inverter's Bluetooth connection rather than its cloud link. The inverter has no local network interface, and its cloud link only sends a snapshot every five minutes. Bluetooth is local, updates about once a second, and keeps working when the internet doesn't.
 
+## Getting started
+
+1. Find your inverter's Bluetooth address. Flash [`examples/find-mac.yaml`](examples/find-mac.yaml) to your ESP32 and watch its log for a line starting "Found Delta BDI". It gives the MAC to use.
+2. Pick a config. [`examples/minimal.yaml`](examples/minimal.yaml) is read-only with the most useful sensors. [`examples/ford-his.yaml`](examples/ford-his.yaml) has every reading, with the controls commented out. Put in your inverter's MAC and your board.
+3. Close M Professional on your phone before you flash: the inverter takes one Bluetooth connection at a time.
+
+Both configs load delta_bdi straight from GitHub:
+
+```yaml
+external_components:
+  - source: github://aminorjourney/esphome-delta-bdi
+    components: [delta_bdi]
+```
+
 ## Hardware
 
 Any ESP32 with Bluetooth LE works: the original ESP32, the S3 or the C3. The ESP32-S2 won't, because it has no Bluetooth. The component is built and tested on ESP-IDF.

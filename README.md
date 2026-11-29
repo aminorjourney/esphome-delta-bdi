@@ -44,6 +44,10 @@ Live readings, with a power-flow card:
 
 ![Live view: power flow, grid status, frequency, power, running mode and link health](docs/images/live.webp)
 
+A gated change: Acknowledge risk is on, the countdown is running, and the export limit change has been read back from the inverter:
+
+![Gated change: Acknowledge risk on, 48 seconds left, export limit set to 1000 W and confirmed](docs/images/gated-change.png)
+
 The inverter's identity and firmware:
 
 ![Identity view: model, installation type, grid profile, fingerprint and firmware versions](docs/images/identity.webp)

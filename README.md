@@ -40,7 +40,7 @@ With everything enabled, the build uses about 65 % of the XIAO's flash and 40 % 
 
 ## Placement
 
-The inverter's own Bluetooth is weak, so put the bridge as close to it as you can. My bridge sits about 4 feet away with a clear line of sight. Over a 24-hour test the signal had a median of −88 dBm, with single readings down to −116 dBm. That's what you'd expect from much further away. Even so, the link never dropped, and data was never more than 1.35 seconds old. (M Professional users report the same: the app has to be within about 5 feet.)
+The inverter's Bluetooth is a small ST SPBTLE-RF module inside a metal case, so its signal is weak: put the bridge as close to it as you can. My bridge sits about 4 feet away with a clear line of sight. Over a 24-hour test the signal had a median of −88 dBm, with single readings down to −116 dBm. That's what you'd expect from much further away. Even so, the link never dropped, and data was never more than 1.35 seconds old. (M Professional users report the same: the app has to be within about 5 feet.)
 
 At about −88 dBm the link works but has little to spare. Keep the bridge within a few feet of the inverter, use a proper external antenna and point it towards the inverter. Keep metal and walls out of the way.
 

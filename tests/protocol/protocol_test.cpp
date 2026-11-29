@@ -332,6 +332,10 @@ static void test_write_gate() {
   g.fresh = true;
   CHECK(check_write(g, REG_EXPORT_LIMIT, 0) == Refusal::NOT_ARMED);
   g.armed = true;
+  CHECK(check_write(g, REG_EXPORT_LIMIT, 0) == Refusal::GRID_NOT_CONNECTED);
+  CHECK(check_write(g, REG_OPERATING_MODE, 8) == Refusal::GRID_NOT_CONNECTED);
+  CHECK(check_write(g, REG_BACKUP_RESERVE, 30) == Refusal::GRID_NOT_CONNECTED);
+  g.grid_connected = true;
   CHECK(check_write(g, REG_EXPORT_LIMIT, 0) == Refusal::NONE);
   CHECK(check_write(g, REG_EXPORT_LIMIT, 40000) == Refusal::OUT_OF_RANGE);
   g.busy = true;
@@ -344,7 +348,7 @@ static void test_write_gate() {
 
 static WriteGate open_gate() {
   WriteGate g;
-  g.verified = g.fresh = g.armed = true;
+  g.verified = g.fresh = g.armed = g.grid_connected = true;
   return g;
 }
 
@@ -373,6 +377,9 @@ static void test_sleep_solar_ds() {
   CHECK(check_write(g, REG_SOLAR_ONLY, 0) == Refusal::NEEDS_GRID_TIED_ONLY);
   g.grid_tied_only = true;
   CHECK(check_write(g, REG_SOLAR_ONLY, 0) == Refusal::NONE);
+  g.grid_connected = false;
+  CHECK(check_write(g, REG_SYSTEM_SLEEP, 1) == Refusal::GRID_NOT_CONNECTED);
+  CHECK(check_write(g, REG_SOLAR_ONLY, 1) == Refusal::GRID_NOT_CONNECTED);
 
   WriteGate d = open_gate();
   CHECK(check_write(d, REG_DS_SHUTDOWN, 1) == Refusal::DS_STATE_UNKNOWN);
@@ -382,6 +389,8 @@ static void test_sleep_solar_ds() {
   d.ds_charge_state = 0;
   CHECK(check_write(d, REG_DS_SHUTDOWN, 1) == Refusal::NONE);
   d.armed = false;
+  CHECK(check_write(d, REG_DS_SHUTDOWN, 1) == Refusal::NONE);
+  d.grid_connected = false;
   CHECK(check_write(d, REG_DS_SHUTDOWN, 1) == Refusal::NONE);
   d.verified = false;
   CHECK(check_write(d, REG_DS_SHUTDOWN, 1) == Refusal::UNVERIFIED);

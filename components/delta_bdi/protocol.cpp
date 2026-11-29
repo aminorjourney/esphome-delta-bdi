@@ -698,6 +698,8 @@ Refusal check_write(const WriteGate &gate, uint16_t addr, int32_t value) {
     return Refusal::NOT_ARMED;
   if (gate.busy)
     return Refusal::BUSY;
+  if (!gate.grid_connected && addr != REG_DS_SHUTDOWN)
+    return Refusal::GRID_NOT_CONNECTED;
   if (addr == REG_SYSTEM_SLEEP || addr == REG_SLEEP_SAVED || addr == REG_SOLAR_ONLY) {
     if (!gate.ems_known)
       return Refusal::EMS_UNKNOWN;

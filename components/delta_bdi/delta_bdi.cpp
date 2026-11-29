@@ -971,6 +971,7 @@ void DeltaBdi::request_write(uint16_t addr, int32_t value) {
   gate.fresh = this->is_fresh();
   gate.armed = this->acknowledge_.armed(now);
   gate.busy = this->write_state_ != WriteState::IDLE;
+  gate.grid_connected = this->grid_connected_();
   uint32_t ems = 0;
   gate.ems_known = this->control_value_(REG_EMS_ENABLE, &ems);
   gate.ems_enabled = ems == 1;
@@ -1107,8 +1108,8 @@ void DeltaBdi::queue_write_(const Frame &frame, uint16_t addr, int32_t value, bo
   this->write_state_ = WriteState::QUEUED;
 }
 
-// Danger actions need the grid Connected: never while islanding, starting backup or reconnecting, so nothing changes
-// during an outage.
+// Controls need the grid Connected (Dark Start Battery shutdown excepted): never while islanding, starting backup or
+// reconnecting, so nothing changes during an outage.
 bool DeltaBdi::grid_connected_() const {
   return this->grid_status_known_ &&
          (this->grid_status_ == GridStatus::CONNECTED || this->grid_status_ == GridStatus::EXPORTING);

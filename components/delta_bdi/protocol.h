@@ -301,6 +301,7 @@ struct WriteGate {
   bool fresh{false};
   bool armed{false};
   bool busy{false};
+  bool grid_connected{false};
   bool ems_known{false};
   bool ems_enabled{false};
   bool grid_tied_only{false};

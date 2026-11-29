@@ -38,6 +38,22 @@ external_components:
     components: [delta_bdi]
 ```
 
+## Screenshots
+
+Live readings, with a power-flow card:
+
+![Live view: power flow, grid status, frequency, power, running mode and link health](docs/images/live.webp)
+
+The inverter's identity and firmware:
+
+![Identity view: model, installation type, grid profile, fingerprint and firmware versions](docs/images/identity.webp)
+
+Its grid-code settings (read-only):
+
+![Grid code view: voltage and frequency trips, sync window and Volt-Var points](docs/images/grid-code.webp)
+
+The dashboard is in [`examples/dashboard.yaml`](examples/dashboard.yaml), ready to paste into Home Assistant.
+
 ## Hardware
 
 Any ESP32 with Bluetooth LE works: the original ESP32, the S3 or the C3. The ESP32-S2 won't, because it has no Bluetooth. The component is built and tested on ESP-IDF.

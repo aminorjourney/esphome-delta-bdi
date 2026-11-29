@@ -1,0 +1,100 @@
+# A Home Assistant dashboard for examples/ford-his.yaml. Entity IDs assume that config's friendly_name (Delta BDI)
+# and entity names; change them if yours differ.
+#
+# To use it: Settings > Dashboards > Add dashboard > New dashboard from scratch, then open it, choose Edit, then the
+# three-dot menu > Raw configuration editor, and paste this in.
+#
+# The power-flow card is power-flow-card-plus, a custom card installed through HACS. Without it, delete that card.
+# The Gated change view needs the controls turned on in ford-his.yaml: caution_controls: true on the hub, plus
+# acknowledge_risk, gate_time_left, export_limit and control_status.
+title: Delta BDI
+views:
+  - title: Live
+    path: live
+    icon: mdi:flash
+    type: sections
+    max_columns: 3
+    sections:
+      - type: grid
+        cards:
+          - type: heading
+            heading: Power flow
+          - type: custom:power-flow-card-plus
+            grid_options:
+              columns: 12
+            entities:
+              grid:
+                entity: sensor.delta_bdi_grid_power
+                name: Grid
+              solar:
+                entity: sensor.delta_bdi_solar_power
+                name: Solar
+            w_decimals: 0
+            kw_decimals: 2
+            watt_threshold: 1000
+            clickable_entities: false
+            display_zero_lines:
+              mode: show
+      - type: grid
+        cards:
+          - type: heading
+            heading: Grid
+          - {type: tile, entity: sensor.delta_bdi_grid_status, name: Grid status}
+          - {type: tile, entity: sensor.delta_bdi_grid_frequency, name: Grid frequency}
+          - {type: tile, entity: sensor.delta_bdi_grid_power, name: Grid power}
+          - {type: tile, entity: sensor.delta_bdi_home_load_power, name: Home load (inverter)}
+          - {type: tile, entity: sensor.delta_bdi_solar_power, name: Solar power}
+          - {type: tile, entity: sensor.delta_bdi_running_mode, name: Running mode}
+          - {type: tile, entity: sensor.delta_bdi_battery_state, name: Battery state}
+      - type: grid
+        cards:
+          - type: heading
+            heading: Link health
+          - {type: tile, entity: binary_sensor.delta_bdi_link_connected, name: Link connected}
+          - {type: tile, entity: sensor.delta_bdi_data_age, name: Data age}
+          - {type: tile, entity: sensor.delta_bdi_ble_inverter_signal, name: BLE inverter signal}
+          - {type: tile, entity: binary_sensor.delta_bdi_fault, name: Fault}
+  - title: Gated change
+    path: gated-change
+    icon: mdi:shield-key
+    type: sections
+    max_columns: 2
+    sections:
+      - type: grid
+        cards:
+          - type: heading
+            heading: Make a gated change
+          - type: entities
+            state_color: true
+            entities:
+              - {entity: switch.delta_bdi_acknowledge_risk, name: Acknowledge risk}
+              - {entity: sensor.delta_bdi_seconds_left_to_make_gated_change, name: Seconds left to make gated change}
+              - {entity: number.delta_bdi_export_limit, name: Export limit}
+              - {entity: sensor.delta_bdi_control_status, name: Control status}
+  - title: Identity
+    path: identity
+    icon: mdi:card-account-details
+    type: sections
+    max_columns: 2
+    sections:
+      - type: grid
+        cards:
+          - type: heading
+            heading: Inverter
+          - type: entities
+            entities:
+              - {entity: sensor.delta_bdi_model, name: Model}
+              - {entity: sensor.delta_bdi_installation_type, name: Installation type}
+              - {entity: sensor.delta_bdi_grid_profile, name: Grid profile}
+              - {entity: sensor.delta_bdi_fingerprint, name: Fingerprint}
+      - type: grid
+        cards:
+          - type: heading
+            heading: Firmware
+          - type: entities
+            entities:
+              - {entity: sensor.delta_bdi_system_version, name: System}
+              - {entity: sensor.delta_bdi_power_version, name: Power}
+              - {entity: sensor.delta_bdi_safety_version, name: Safety}
+              - {entity: sensor.delta_bdi_d2d_version, name: D2D}
+              - {entity: sensor.delta_bdi_whb_version, name: WHB}

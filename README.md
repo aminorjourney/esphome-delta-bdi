@@ -8,6 +8,22 @@ It works by using an ESP32 board as a bridge. I used a Seeed Studio XIAO ESP32-S
 
 It uses the inverter's Bluetooth connection rather than its cloud link. The inverter has no local network interface, and its cloud link only sends a snapshot every five minutes. Bluetooth is local, updates about once a second, and keeps working when the internet doesn't.
 
+## Supported inverters
+
+I've only been able to test this on the inverter I own, an E4_BDI. The other BDI-series models should work, but I can't test units I don't have.
+
+| Model | Status |
+|---|---|
+| E4_BDI | Tested: readings and controls, on system firmware 1.1.37 |
+| E6_BDI, E8_BDI, E10_BDI | Untested: should be found and read, but controls stay locked |
+
+What's different on the untested models:
+- **Controls are locked.** Changes are only allowed on an inverter whose model and firmware have been verified, which today means an E4_BDI on system firmware 1.1.37. On any other model or firmware, every control refuses and the readings carry on as normal.
+- **Ratings differ.** The bigger models handle more power and current, so some readings will be larger. They should come from the same registers, but I can't confirm that.
+- **The Bluetooth name may differ.** The bridge looks for a name starting with the model, such as `E8_BDI`. If yours doesn't show up, find its address with M Professional or a scanner app (see Getting started).
+
+If you have an E6, E8 or E10, please open an issue with what works and what doesn't. Include the Fingerprint sensor's value (it holds only the model and firmware versions), and leave out your serial number.
+
 ## Getting started
 
 1. Find your inverter's Bluetooth address. Flash [`examples/find-mac.yaml`](examples/find-mac.yaml) to your ESP32 and watch its log for a line starting "Found Delta BDI". It gives the MAC to use. You can also find it in the M Professional app, or with any Bluetooth LE scanner app: look for a device whose name starts with your model, such as `E4_BDI`.

@@ -12,7 +12,7 @@ logger:
 
 api:
   encryption:
-    key: !secret api_key
+    key: !secret delta_bdi_api_key
 
 ota:
   - platform: esphome

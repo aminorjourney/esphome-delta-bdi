@@ -102,6 +102,11 @@ There are two levels.
 
 **Danger controls** are settings that could stop your inverter working or break your grid connection: zero export, the utility code, disabling EMS, and grid trip times. You have to type a specific sentence into your YAML to compile them in at all, and list each one you want. To use one, you pick it, then type the code it shows you within 60 seconds.
 
+Please take the Danger controls seriously:
+- **They change how your system behaves on the grid.** The utility code and trip times decide when your inverter disconnects from the grid. Your utility approved your system with specific settings, and changing them without its agreement can put you outside your interconnection approval.
+- **Some can't be undone from here.** Disabling EMS has no matching "enable" control. Putting it back means the installer or M Professional.
+- **Most people never need them.** If you're not sure whether you do, you don't. Leave `danger_controls` out of your config, and none of this is even compiled in.
+
 Whatever the level, a change is refused unless:
 - your inverter's firmware is one we've verified (today: system firmware 1.1.37 on an E4_BDI)
 - the data from the inverter is fresh
@@ -111,6 +116,12 @@ Whatever the level, a change is refused unless:
 Shutting down the Dark Start Battery is the exception. You use it to power the inverter down completely, for example to do a full system reboot, so it's meant for when mains and DC are off. It skips the grid check and doesn't need Acknowledge risk. Instead, it checks that the AC breaker and DC switch are off.
 
 I'd recommend keeping these controls away from voice assistants and automations: change them by hand, when you mean to.
+
+## Use at your own risk
+
+This is an unofficial project. It isn't made, supported or endorsed by Delta or Ford, and using it may affect your warranty or your agreement with your utility.
+
+It talks to equipment that's connected to your home's electrical supply and the grid. I've built in every safeguard I could, but I can't promise it's free of bugs, and I can't test every model or firmware. Anything you change with it, especially with the Danger controls, is your decision and your responsibility. If you're unsure, ask your installer before you change anything.
 
 ## Licence
 

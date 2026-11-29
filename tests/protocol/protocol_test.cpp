@@ -239,6 +239,10 @@ static void test_identity_decoders() {
 
   char model[MODEL_LEN];
   CHECK(model_from_name("E4_BDI_TEST SN:0000", model, sizeof(model)) && std::strcmp(model, "E4_BDI") == 0);
+  CHECK(model_from_name("E6_BDI", model, sizeof(model)) && std::strcmp(model, "E6_BDI") == 0);
+  CHECK(model_from_name("E8_BDI_X", model, sizeof(model)) && std::strcmp(model, "E8_BDI") == 0);
+  CHECK(model_from_name("E10_BDI", model, sizeof(model)) && std::strcmp(model, "E10_BDI") == 0);
+  CHECK(model_from_name("E5_BDI", model, sizeof(model)) == false);
   CHECK(model_from_name("FR:R20", model, sizeof(model)) == false);
   CHECK(model_from_name("", model, sizeof(model)) == false);
 

@@ -566,7 +566,7 @@ bool format_serial(const uint8_t *data, size_t len, char *out, size_t out_len) {
 
 // The advertised name also carries the serial number, so keep only the model prefix.
 bool model_from_name(const char *name, char *out, size_t out_len) {
-  static const char *const MODELS[] = {"E4_BDI"};
+  static const char *const MODELS[] = {"E4_BDI", "E6_BDI", "E8_BDI", "E10_BDI"};
   for (const char *model : MODELS) {
     size_t n = std::strlen(model);
     if (std::strncmp(name, model, n) == 0 && n < out_len) {

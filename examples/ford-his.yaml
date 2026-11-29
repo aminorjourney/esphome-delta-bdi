@@ -77,11 +77,13 @@ sensor:
       name: Busbar rating
     data_age:
       name: Data age
-  # Link signal comes from ESPHome's own ble_client sensor.
+    # gate_time_left:
+    #   name: Seconds left to make gated change
+  # BLE inverter signal comes from ESPHome's own ble_client sensor.
   - platform: ble_client
     ble_client_id: inverter
     type: rssi
-    name: Link signal
+    name: BLE inverter signal
 
 binary_sensor:
   - platform: delta_bdi

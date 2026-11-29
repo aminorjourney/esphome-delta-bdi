@@ -47,7 +47,10 @@ DANGER_ACTIONS = {
     "zero_export": ["Enable zero export", "Disable zero export"],
     "utility_code": [f"Set utility code: {name}" for name in UTILITY_CODES],
     "disable_ems": ["Disable EMS"],
+    # Set through the trip-time numbers, not the Danger action select.
+    "trip_times": [],
 }
+DANGER_GRID_CODE_ACTIONS = ("trip_times",)
 
 
 def _danger_phrase(value):
@@ -179,6 +182,8 @@ async def to_code(config: ConfigType) -> None:
             cg.add_define("USE_DELTA_BDI_DANGER")
             for action in danger[CONF_ACTIONS]:
                 cg.add_define(f"USE_DELTA_BDI_DANGER_{action.upper()}")
+                if action in DANGER_GRID_CODE_ACTIONS:
+                    cg.add_define("USE_DELTA_BDI_GRID_CODE")
         var = cg.new_Pvariable(config[CONF_ID])
         await cg.register_component(var, config)
         await ble_client.register_ble_node(var, config)

@@ -826,6 +826,8 @@ const char *refusal_reason(Refusal refusal) {
       return "Dark Start Battery state (40413) has not been read yet";
     case Refusal::DS_NOT_ISOLATED:
       return "turn off the AC breaker and DC switch first";
+    case Refusal::WRONG_UTILITY_CODE:
+      return "utility code is not IEEE 1547a";
     default:
       return "refused";
   }
@@ -902,11 +904,64 @@ Refusal check_danger(const DangerGate &gate) {
   return Refusal::NONE;
 }
 
+#ifdef USE_DELTA_BDI_DANGER_TRIP_TIMES
+// Raw values count 0.01 s.
+const TripTimeLimit TRIP_TIME_LIMITS[TRIP_TIME_LIMITS_COUNT] = {
+    {41617, "OV1", 100, 1300},   // 110-120 %: 1-13 s
+    {41225, "UV1", 200, 2100},   // 60-88 %: 2-21 s
+    {41221, "UV2", 100, 1100},   // 45-60 %: 1-11 s
+    {44017, "OF1", 200, 30000},  // 60.5 Hz: 2-300 s
+    {43617, "UF1", 200, 30000},  // 59.5 Hz: 2-300 s
+    {44013, "OF2", 16, 1000},    // 62.0 Hz: 0.16-10 s
+    {43613, "UF2", 16, 1000},    // 57.0 Hz: 0.16-10 s
+};
+
+int find_trip_time(uint16_t addr) {
+  for (size_t i = 0; i < TRIP_TIME_LIMITS_COUNT; i++) {
+    if (TRIP_TIME_LIMITS[i].addr == addr)
+      return int(i);
+  }
+  return -1;
+}
+
+bool encode_trip_time(const TripTimeLimit &limit, float seconds, uint16_t *raw) {
+  if (!(seconds >= 0.0f) || !(seconds <= 655.0f))
+    return false;
+  long r = std::lround(seconds * 100.0f);
+  if (r < limit.min_raw || r > limit.max_raw)
+    return false;
+  *raw = uint16_t(r);
+  return true;
+}
+
+bool make_trip_time_action(const TripTimeLimit &limit, uint16_t raw, TripTimeAction *out) {
+  if (raw < limit.min_raw || raw > limit.max_raw)
+    return false;
+  std::snprintf(out->label, sizeof(out->label), "Set %s time to %u.%02u s", limit.name, raw / 100u, raw % 100u);
+  std::snprintf(out->phrase, sizeof(out->phrase), "%s TIME %u.%02u", limit.name, raw / 100u, raw % 100u);
+  out->action = DangerAction{out->label, out->phrase, {{StepKind::MODBUS, limit.addr, 0, 0, raw}}, 1, limit.addr, raw};
+  return true;
+}
+
+static bool is_trip_time_action(const DangerAction &action) {
+  if (action.step_count != 1 || action.steps[0].kind != StepKind::MODBUS)
+    return false;
+  const DangerStep &st = action.steps[0];
+  int i = find_trip_time(st.addr);
+  return i >= 0 && st.value >= TRIP_TIME_LIMITS[i].min_raw && st.value <= TRIP_TIME_LIMITS[i].max_raw &&
+         action.check_addr == st.addr && action.check_value == st.value;
+}
+#endif
+
 static bool is_danger_action(const DangerAction &action) {
   for (const auto &a : DANGER_ACTIONS) {
     if (&a == &action)
       return true;
   }
+#ifdef USE_DELTA_BDI_DANGER_TRIP_TIMES
+  if (is_trip_time_action(action))
+    return true;
+#endif
   return false;
 }
 

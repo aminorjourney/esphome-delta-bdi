@@ -415,7 +415,6 @@ static void test_acknowledge() {
 
 #ifdef USE_DELTA_BDI_DANGER
 static void test_danger_actions() {
-  CHECK(DANGER_ACTIONS_COUNT > 0);
 #ifdef USE_DELTA_BDI_CAUTION
   CHECK(write_frame(REG_ZERO_EXPORT, 1).empty());
   CHECK(write_frame(REG_UTILITY_CODE, 1).empty());
@@ -506,6 +505,8 @@ static void test_danger_gate() {
 }
 
 static void test_danger_challenge() {
+  if (DANGER_ACTIONS_COUNT == 0)
+    return;
   const DangerAction *on = &DANGER_ACTIONS[0];
   auto typed = [on](const char *pad, const char *code, const char *tail = "") {
     static char buf[DANGER_PROMPT_LEN + 4];
@@ -591,8 +592,70 @@ static void test_grid_code() {
 }
 #endif
 
+#ifdef USE_DELTA_BDI_DANGER_TRIP_TIMES
+static void test_trip_times() {
+  for (const auto &t : TRIP_TIME_LIMITS) {
+    int g = find_grid_code_setting(t.addr);
+    CHECK(g >= 0 && t.min_raw < t.max_raw);
+    CHECK(std::fabs(decode_grid_code(GRID_CODE_SETTINGS[g], t.max_raw) - t.max_raw / 100.0f) < 0.001f);
+  }
+  CHECK(find_trip_time(41613) < 0 && find_trip_time(41217) < 0 && find_trip_time(41618) < 0);
+  const TripTimeLimit &ov1 = TRIP_TIME_LIMITS[find_trip_time(41617)];
+  const TripTimeLimit &of2 = TRIP_TIME_LIMITS[find_trip_time(44013)];
+  uint16_t raw = 0;
+  CHECK(encode_trip_time(ov1, 5.0f, &raw) && raw == 500);
+  CHECK(encode_trip_time(ov1, 1.0f, &raw) && raw == 100);
+  CHECK(encode_trip_time(ov1, 13.0f, &raw) && raw == 1300);
+  raw = 7;
+  CHECK(!encode_trip_time(ov1, 0.99f, &raw) && !encode_trip_time(ov1, 13.01f, &raw) && raw == 7);
+  CHECK(!encode_trip_time(ov1, -1.0f, &raw) && !encode_trip_time(ov1, NAN, &raw) && !encode_trip_time(ov1, 1e9f, &raw));
+  CHECK(encode_trip_time(of2, 0.16f, &raw) && raw == 16 && !encode_trip_time(of2, 0.15f, &raw));
+  const TripTimeLimit &uf1 = TRIP_TIME_LIMITS[find_trip_time(43617)];
+  CHECK(encode_trip_time(uf1, 300.0f, &raw) && raw == 30000 && !encode_trip_time(uf1, 300.01f, &raw));
+
+  TripTimeAction a;
+  CHECK(!make_trip_time_action(ov1, 99, &a) && !make_trip_time_action(ov1, 1301, &a));
+  CHECK(make_trip_time_action(ov1, 500, &a));
+  CHECK(std::strcmp(a.label, "Set OV1 time to 5.00 s") == 0 && std::strcmp(a.phrase, "OV1 TIME 5.00") == 0);
+  CHECK(a.action.label == a.label && a.action.phrase == a.phrase && a.action.step_count == 1 &&
+        a.action.check_addr == 41617 && a.action.check_value == 500);
+  Frame f = danger_step_frame(a.action, 0);
+  CHECK(f.len == 8 && f.data[0] == 0x01 && f.data[1] == 0x06 && f.data[2] == 0xA2 && f.data[3] == 0x91 &&
+        f.data[4] == 0x01 && f.data[5] == 0xF4 && crc16_modbus(f.data, 6) == uint16_t(f.data[6] | (f.data[7] << 8)));
+  CHECK(danger_step_frame(a.action, 1).empty());
+
+  DangerAction forged = a.action;
+  forged.steps[0].value = 1301;
+  forged.check_value = 1301;
+  CHECK(danger_step_frame(forged, 0).empty());
+  forged = a.action;
+  forged.steps[0].addr = 41613;
+  forged.check_addr = 41613;
+  CHECK(danger_step_frame(forged, 0).empty());
+  forged = a.action;
+  forged.check_value = 600;
+  CHECK(danger_step_frame(forged, 0).empty());
+  forged = a.action;
+  forged.steps[0].kind = StepKind::FRAMED;
+  CHECK(danger_step_frame(forged, 0).empty());
+
+  DangerChallenge c;
+  c.issue(&a.action, 482, 1000);
+  char want[DANGER_PROMPT_LEN];
+  c.expected(want, sizeof(want));
+  CHECK(std::strcmp(want, "OV1 TIME 5.00 0482") == 0);
+  const DangerAction *got = nullptr;
+  CHECK(c.confirm("OV1 TIME 5.00 0482", 2000, &got) == ChallengeResult::OK && got == &a.action);
+  CHECK(std::strcmp(refusal_reason(Refusal::WRONG_UTILITY_CODE), "utility code is not IEEE 1547a") == 0);
+  CHECK(find_read(41617) != nullptr && find_read(43613) != nullptr);
+}
+#endif
+
 int main() {
   test_grid_code();
+#ifdef USE_DELTA_BDI_DANGER_TRIP_TIMES
+  test_trip_times();
+#endif
 #ifdef USE_DELTA_BDI_DANGER
   test_danger_actions();
   test_danger_gate();

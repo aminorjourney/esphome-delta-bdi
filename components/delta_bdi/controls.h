@@ -101,6 +101,17 @@ class DeltaBdiDangerText : public text::Text, public Parented<DeltaBdi> {
   void control(const std::string &value) override;
 };
 #endif
+
+#if defined(USE_DELTA_BDI_DANGER_TRIP_TIMES) && defined(USE_NUMBER)
+class DeltaBdiTripTimeNumber : public number::Number, public Parented<DeltaBdi> {
+ public:
+  void set_register(uint16_t addr) { this->addr_ = addr; }
+
+ protected:
+  void control(float value) override;
+  uint16_t addr_{0};
+};
+#endif
 #endif  // USE_DELTA_BDI_DANGER
 
 }  // namespace esphome::delta_bdi

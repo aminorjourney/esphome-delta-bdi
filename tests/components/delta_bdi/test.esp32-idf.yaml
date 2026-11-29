@@ -32,7 +32,7 @@ delta_bdi:
   caution_controls: true
   time_id: sntp_time
   danger_controls:
-    actions: [zero_export, utility_code, disable_ems]
+    actions: [zero_export, utility_code, disable_ems, trip_times]
     i_understand: "This can disable my inverter or break my grid connection"
 
 sensor:
@@ -282,6 +282,20 @@ number:
       name: Max charge rate
     max_discharge_rate:
       name: Max discharge rate
+    ov1_time:
+      name: OV1 time setting
+    uv1_time:
+      name: UV1 time setting
+    uv2_time:
+      name: UV2 time setting
+    of1_time:
+      name: OF1 time setting
+    uf1_time:
+      name: UF1 time setting
+    of2_time:
+      name: OF2 time setting
+    uf2_time:
+      name: UF2 time setting
 
 select:
   - platform: delta_bdi

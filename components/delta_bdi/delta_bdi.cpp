@@ -235,6 +235,11 @@ bool DeltaBdi::send_grid_code_read_() {
       if (this->grid_code_sensors_[i] != nullptr)
         return this->send_(read_frame(GRID_CODE_SETTINGS[i].read.addr));
 #endif
+#if defined(USE_DELTA_BDI_DANGER_TRIP_TIMES) && defined(USE_NUMBER)
+      int t = find_trip_time(GRID_CODE_SETTINGS[i].read.addr);
+      if (t >= 0 && this->trip_time_numbers_[t] != nullptr)
+        return this->send_(read_frame(GRID_CODE_SETTINGS[i].read.addr));
+#endif
       continue;
     }
     i -= GRID_CODE_SETTINGS_COUNT;
@@ -274,6 +279,9 @@ bool DeltaBdi::handle_grid_code_read_(uint16_t addr, uint32_t value) {
     return false;
 #ifdef USE_SENSOR
   PUBLISH_STATE(this->grid_code_sensors_[i], decode_grid_code(GRID_CODE_SETTINGS[i], value));
+#endif
+#ifdef USE_DELTA_BDI_DANGER_TRIP_TIMES
+  this->publish_trip_time_(find_trip_time(addr), value);
 #endif
   return true;
 }
@@ -1288,6 +1296,15 @@ void DeltaBdi::handle_write_reply_(const Reply &reply) {
 #endif
 
 #ifdef USE_DELTA_BDI_DANGER
+DangerGate DeltaBdi::danger_gate_() const {
+  DangerGate gate;
+  gate.verified = this->writes_allowed();
+  gate.fresh = this->is_fresh();
+  gate.grid_connected = this->grid_connected_();
+  gate.busy = this->write_state_ != WriteState::IDLE;
+  return gate;
+}
+
 void DeltaBdi::publish_danger_prompt_(const char *prompt) {
 #ifdef USE_TEXT_SENSOR
   PUBLISH_STATE(this->danger_prompt_text_sensor_, prompt);
@@ -1315,12 +1332,7 @@ void DeltaBdi::danger_select(const char *label) {
     this->end_danger_("");
     return;
   }
-  DangerGate gate;
-  gate.verified = this->writes_allowed();
-  gate.fresh = this->is_fresh();
-  gate.grid_connected = this->grid_connected_();
-  gate.busy = this->write_state_ != WriteState::IDLE;
-  Refusal refusal = check_danger(gate);
+  Refusal refusal = check_danger(this->danger_gate_());
   char prompt[DANGER_PROMPT_LEN + 8];
   if (refusal != Refusal::NONE) {
     ESP_LOGW(TAG, "Danger action '%s' refused: %s", label, refusal_reason(refusal));
@@ -1360,12 +1372,11 @@ void DeltaBdi::danger_confirm(const std::string &typed) {
     default:
       break;
   }
-  DangerGate gate;
-  gate.verified = this->writes_allowed();
-  gate.fresh = this->is_fresh();
-  gate.grid_connected = this->grid_connected_();
-  gate.busy = this->write_state_ != WriteState::IDLE;
-  Refusal refusal = check_danger(gate);
+  Refusal refusal = check_danger(this->danger_gate_());
+#ifdef USE_DELTA_BDI_DANGER_TRIP_TIMES
+  if (refusal == Refusal::NONE && action == &this->trip_action_.action && this->utility_code_ != TRIP_TIME_UTILITY_CODE)
+    refusal = Refusal::WRONG_UTILITY_CODE;
+#endif
   if (refusal != Refusal::NONE) {
     ESP_LOGW(TAG, "Danger action '%s' refused at confirmation: %s", action->label, refusal_reason(refusal));
     this->publish_status_("Refused: %s: %s", action->label, refusal_reason(refusal));
@@ -1407,6 +1418,63 @@ void DeltaBdi::abort_danger_(const char *reason) {
   this->write_state_ = WriteState::READBACK;
 }
 
+#ifdef USE_DELTA_BDI_DANGER_TRIP_TIMES
+// Setting a trip time doesn't write it: it arms the usual Danger challenge for that value, checked again at
+// confirmation.
+void DeltaBdi::trip_time_select(uint16_t addr, float seconds) {
+  this->challenge_.clear();
+  int i = find_trip_time(addr);
+  if (i < 0)
+    return;
+  const TripTimeLimit &limit = TRIP_TIME_LIMITS[i];
+  uint16_t raw = 0;
+  Refusal refusal = Refusal::NONE;
+  if (this->utility_code_ != TRIP_TIME_UTILITY_CODE) {
+    refusal = Refusal::WRONG_UTILITY_CODE;
+  } else if (!encode_trip_time(limit, seconds, &raw)) {
+    refusal = Refusal::OUT_OF_RANGE;
+  } else {
+    refusal = check_danger(this->danger_gate_());
+  }
+  if (refusal == Refusal::NONE && !make_trip_time_action(limit, raw, &this->trip_action_))
+    refusal = Refusal::OUT_OF_RANGE;
+  char prompt[DANGER_PROMPT_LEN + 8];
+  if (refusal != Refusal::NONE) {
+    ESP_LOGW(TAG, "%s time %.2f s refused: %s (allowed %u.%02u to %u.%02u s)", limit.name, seconds,
+             refusal_reason(refusal), limit.min_raw / 100u, limit.min_raw % 100u, limit.max_raw / 100u,
+             limit.max_raw % 100u);
+    this->publish_status_("Refused: %s time %.2f s: %s", limit.name, seconds, refusal_reason(refusal));
+    std::snprintf(prompt, sizeof(prompt), "Refused: %s", refusal_reason(refusal));
+    this->end_danger_(prompt);
+    uint32_t current = 0;
+    if (this->watched_value_(addr, &current))
+      this->publish_trip_time_(i, current);
+    return;
+  }
+  this->challenge_.issue(&this->trip_action_.action, uint16_t(1000 + random_uint32() % 9000), millis());
+  char want[DANGER_PROMPT_LEN];
+  this->challenge_.expected(want, sizeof(want));
+  std::snprintf(prompt, sizeof(prompt), "Type: %s", want);
+  this->publish_danger_prompt_(prompt);
+  ESP_LOGW(TAG, "Danger action '%s' armed: type the code shown within 60 s", this->trip_action_.label);
+}
+
+void DeltaBdi::publish_trip_time_(int index, uint32_t raw) {
+#ifdef USE_NUMBER
+  if (index >= 0 && this->trip_time_numbers_[index] != nullptr)
+    this->trip_time_numbers_[index]->publish_state(float(raw & 0xFFFF) / 100.0f);
+#endif
+}
+
+#ifdef USE_NUMBER
+void DeltaBdi::set_trip_time_number(uint16_t addr, DeltaBdiTripTimeNumber *number) {
+  int i = find_trip_time(addr);
+  if (i >= 0)
+    this->trip_time_numbers_[i] = number;
+}
+#endif
+#endif
+
 void DeltaBdi::watch_value_(uint16_t addr, uint32_t value) {
   for (size_t i = 0; i < this->watched_count_; i++) {
     if (this->watched_[i].addr == addr) {
@@ -1414,13 +1482,14 @@ void DeltaBdi::watch_value_(uint16_t addr, uint32_t value) {
       return;
     }
   }
-  for (size_t i = 0; i < DANGER_ACTIONS_COUNT; i++) {
-    if (DANGER_ACTIONS[i].check_addr == addr &&
-        this->watched_count_ < sizeof(this->watched_) / sizeof(this->watched_[0])) {
-      this->watched_[this->watched_count_++] = {addr, value};
-      return;
-    }
-  }
+  bool wanted = false;
+  for (size_t i = 0; i < DANGER_ACTIONS_COUNT; i++)
+    wanted = wanted || DANGER_ACTIONS[i].check_addr == addr;
+#ifdef USE_DELTA_BDI_DANGER_TRIP_TIMES
+  wanted = wanted || find_trip_time(addr) >= 0;
+#endif
+  if (wanted && this->watched_count_ < sizeof(this->watched_) / sizeof(this->watched_[0]))
+    this->watched_[this->watched_count_++] = {addr, value};
 }
 
 bool DeltaBdi::watched_value_(uint16_t addr, uint32_t *value) const {

@@ -176,6 +176,12 @@ class DeltaBdi : public ble_client::BLEClientNode, public DeltaBdiListener, publ
 #ifdef USE_TEXT
   void set_danger_confirm_text(DeltaBdiDangerText *text) { this->danger_confirm_text_ = text; }
 #endif
+#ifdef USE_DELTA_BDI_DANGER_TRIP_TIMES
+  void trip_time_select(uint16_t addr, float seconds);
+#ifdef USE_NUMBER
+  void set_trip_time_number(uint16_t addr, DeltaBdiTripTimeNumber *number);
+#endif
+#endif
 #endif
 
  protected:
@@ -230,6 +236,7 @@ class DeltaBdi : public ble_client::BLEClientNode, public DeltaBdiListener, publ
   void watch_value_(uint16_t addr, uint32_t value);
   bool watched_value_(uint16_t addr, uint32_t *value) const;
   void publish_danger_prompt_(const char *prompt);
+  DangerGate danger_gate_() const;
 #endif
   bool send_poll_read_();
   void handle_identity_framed_(const Reply &reply);
@@ -302,13 +309,20 @@ class DeltaBdi : public ble_client::BLEClientNode, public DeltaBdiListener, publ
     uint16_t addr;
     uint32_t value;
   };
-  WatchedValue watched_[4]{};
+  WatchedValue watched_[12]{};
   size_t watched_count_{0};
 #ifdef USE_SELECT
   DeltaBdiDangerSelect *danger_action_select_{nullptr};
 #endif
 #ifdef USE_TEXT
   DeltaBdiDangerText *danger_confirm_text_{nullptr};
+#endif
+#ifdef USE_DELTA_BDI_DANGER_TRIP_TIMES
+  TripTimeAction trip_action_;
+  void publish_trip_time_(int index, uint32_t raw);
+#ifdef USE_NUMBER
+  DeltaBdiTripTimeNumber *trip_time_numbers_[TRIP_TIME_LIMITS_COUNT]{};
+#endif
 #endif
 #endif
 #ifdef USE_DELTA_BDI_CAUTION

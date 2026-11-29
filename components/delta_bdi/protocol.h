@@ -253,6 +253,7 @@ enum class Refusal : uint8_t {
   NEEDS_GRID_TIED_ONLY,
   DS_STATE_UNKNOWN,
   DS_NOT_ISOLATED,
+  WRONG_UTILITY_CODE,
 };
 const char *refusal_reason(Refusal refusal);
 const char *control_name(uint16_t addr);
@@ -377,6 +378,30 @@ class DangerChallenge {
   uint16_t code_{0};
   uint32_t since_{0};
 };
+
+#ifdef USE_DELTA_BDI_DANGER_TRIP_TIMES
+// Only the trip times IEEE 1547a lets an installer adjust, within its limits. The shortest allowed is the default, so a
+// write can only add ride-through, never make the inverter trip sooner.
+static constexpr int32_t TRIP_TIME_UTILITY_CODE = 1;
+
+struct TripTimeLimit {
+  uint16_t addr;
+  const char *name;
+  uint16_t min_raw;
+  uint16_t max_raw;
+};
+static constexpr size_t TRIP_TIME_LIMITS_COUNT = 7;
+extern const TripTimeLimit TRIP_TIME_LIMITS[TRIP_TIME_LIMITS_COUNT];
+int find_trip_time(uint16_t addr);
+bool encode_trip_time(const TripTimeLimit &limit, float seconds, uint16_t *raw);
+
+struct TripTimeAction {
+  DangerAction action{};
+  char label[32]{};
+  char phrase[24]{};
+};
+bool make_trip_time_action(const TripTimeLimit &limit, uint16_t raw, TripTimeAction *out);
+#endif
 #endif
 
 }  // namespace esphome::delta_bdi

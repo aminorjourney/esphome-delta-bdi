@@ -64,6 +64,10 @@ void DeltaBdiDangerSelect::control(size_t index) { this->parent_->danger_select(
 #ifdef USE_TEXT
 void DeltaBdiDangerText::control(const std::string &value) { this->parent_->danger_confirm(value); }
 #endif
+
+#if defined(USE_DELTA_BDI_DANGER_TRIP_TIMES) && defined(USE_NUMBER)
+void DeltaBdiTripTimeNumber::control(float value) { this->parent_->trip_time_select(this->addr_, value); }
+#endif
 #endif  // USE_DELTA_BDI_DANGER
 
 }  // namespace esphome::delta_bdi

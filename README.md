@@ -10,7 +10,7 @@ It uses the inverter's Bluetooth connection rather than its cloud link. The inve
 
 ## Getting started
 
-1. Find your inverter's Bluetooth address. Flash [`examples/find-mac.yaml`](examples/find-mac.yaml) to your ESP32 and watch its log for a line starting "Found Delta BDI". It gives the MAC to use.
+1. Find your inverter's Bluetooth address. Flash [`examples/find-mac.yaml`](examples/find-mac.yaml) to your ESP32 and watch its log for a line starting "Found Delta BDI". It gives the MAC to use. You can also find it in the M Professional app, or with any Bluetooth LE scanner app: look for a device whose name starts with your model, such as `E4_BDI`.
 2. Pick a config. [`examples/minimal.yaml`](examples/minimal.yaml) is read-only with the most useful sensors. [`examples/ford-his.yaml`](examples/ford-his.yaml) has every reading, with the controls commented out. Put in your inverter's MAC and your board. Add `delta_bdi_api_key` to your `secrets.yaml`, with its own key: the ESPHome dashboard can make one, or use the generator on ESPHome's [Native API page](https://esphome.io/components/api/).
 3. Close M Professional on your phone before you flash: the inverter takes one Bluetooth connection at a time.
 
